@@ -406,6 +406,9 @@ RUN --mount=type=bind,from=build_rixl,src=/app/install,target=/rixl_install \
 RUN --mount=type=bind,from=build_deepep,src=/app/deep_install,target=/deep_install \
     uv pip install --system /deep_install/*.whl
 
+# Copy rocshmem runtime libraries
+COPY --from=build_rocshmem /opt/rocshmem /opt/rocshmem
+
 # RIXL/MoRIIO runtime dependencies (RDMA userspace libraries)
 RUN apt-get update -q -y && apt-get install -q -y \
     librdmacm1 \
@@ -490,6 +493,9 @@ RUN --mount=type=bind,from=export_vllm,src=/,target=/install \
 # Install DeepEP wheel
 RUN --mount=type=bind,from=build_deepep,src=/app/deep_install,target=/deep_install \
     uv pip install --system /deep_install/*.whl
+
+# Copy rocshmem runtime libraries
+COPY --from=build_rocshmem /opt/rocshmem /opt/rocshmem
 
 ARG COMMON_WORKDIR
 ARG BASE_IMAGE

@@ -82,14 +82,14 @@ if [[ -S "${BUILDKIT_SOCKET}" ]]; then
     echo "✅ Found local buildkitd socket at ${BUILDKIT_SOCKET}"
     echo "Using remote driver to connect to buildkitd (warm cache available)"
 
-    # Check if baked-vllm-builder already exists and is using the socket
-    if docker buildx inspect baked-vllm-builder >/dev/null 2>&1; then
-        echo "Using existing baked-vllm-builder"
-        docker buildx use baked-vllm-builder
+    # Check if ${BUILDER_NAME} already exists and is using the socket
+    if docker buildx inspect "${BUILDER_NAME}" >/dev/null 2>&1; then
+        echo "Using existing builder: ${BUILDER_NAME}"
+        docker buildx use "${BUILDER_NAME}"
     else
-        echo "Creating baked-vllm-builder with remote driver"
+        echo "Creating builder '${BUILDER_NAME}' with remote driver"
         docker buildx create \
-            --name baked-vllm-builder \
+            --name "${BUILDER_NAME}" \
             --driver remote \
             --use \
             "unix://${BUILDKIT_SOCKET}"
