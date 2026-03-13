@@ -16,12 +16,14 @@ FROM ${BASE_IMAGE} AS base
 ARG ARG_PYTORCH_ROCM_ARCH
 ENV PYTORCH_ROCM_ARCH=${ARG_PYTORCH_ROCM_ARCH:-${PYTORCH_ROCM_ARCH}}
 
-# Install some basic utilities
+# Install build dependencies and utilities
 RUN apt-get update -q -y && apt-get install -q -y \
     sqlite3 libsqlite3-dev libfmt-dev libmsgpack-dev libsuitesparse-dev \
     apt-transport-https ca-certificates wget curl \
-    ccache mold \
-    && update-alternatives --install /usr/bin/ld ld /usr/bin/mold 100
+    ccache mold
+# Use mold as the default linker — significantly faster than GNU ld/gold for
+# the large C++ link steps in ROCm extension builds (e.g. vLLM, DeepEP, FA).
+RUN update-alternatives --install /usr/bin/ld ld /usr/bin/mold 100
 RUN python3 -m pip install --upgrade pip
 # Remove sccache only if not using sccache (it exists in base image from Dockerfile.rocm_base)
 ARG USE_SCCACHE
@@ -115,7 +117,8 @@ FROM base AS csrc-build-rocm
 ARG COMMON_WORKDIR
 WORKDIR ${COMMON_WORKDIR}/vllm
 # Copy only files HIP compilation depends on — vllm/**/*.py changes don't bust this
-COPY requirements/rocm-build.txt requirements/rocm-build.txt
+COPY requirements/common.txt requirements/common.txt
+COPY requirements/rocm.txt requirements/rocm.txt
 COPY pyproject.toml setup.py CMakeLists.txt ./
 COPY cmake cmake/
 COPY csrc csrc/
@@ -125,7 +128,7 @@ COPY vllm/__init__.py vllm/__init__.py
 ENV SETUPTOOLS_SCM_PRETEND_VERSION="0.0.0+csrc.build"
 RUN --mount=type=cache,target=/root/.cache/ccache \
     --mount=type=cache,target=/root/.cache/uv \
-    uv pip install --system -r requirements/rocm-build.txt \
+    uv pip install --system -r requirements/rocm.txt \
     && MAX_JOBS="${MAX_JOBS:-$(nproc)}" python3 setup.py bdist_wheel --dist-dir=dist
 
 # -----------------------
@@ -141,7 +144,7 @@ ENV VLLM_SKIP_PRECOMPILED_VERSION_SUFFIX=1
 RUN --mount=type=cache,target=/root/.cache/ccache \
     --mount=type=cache,target=/root/.cache/uv \
     cd vllm \
-    && uv pip install --system -r requirements/rocm-build.txt \
+    && uv pip install --system -r requirements/rocm.txt \
     && export VLLM_PRECOMPILED_WHEEL_LOCATION=$(ls /precompiled-wheels/*.whl) \
     && MAX_JOBS="${MAX_JOBS:-$(nproc)}" python3 setup.py bdist_wheel --dist-dir=dist
 FROM scratch AS export_vllm
