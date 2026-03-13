@@ -97,10 +97,10 @@ steps:
   mirror_hardwares: [amdexperimental, amdproduction, amdgfx90a]
   agent_pool: mi250_1
   source_file_dependencies:
-  - tests/standalone_tests/python_only_compile.sh
+  - tests/standalone_tests/python_only_compile_rocm.sh
   - setup.py
   commands:
-  - bash standalone_tests/python_only_compile.sh
+  - bash standalone_tests/python_only_compile_rocm.sh
 
 - label: Basic Correctness Test # 20min
   timeout_in_minutes: 30
@@ -1429,12 +1429,11 @@ steps:
   mirror_hardwares: [amdexperimental]
   agent_pool: mi325_1
   optional: true
-  # grade: Blocking
   source_file_dependencies:
-  - tests/standalone_tests/python_only_compile.sh
+  - tests/standalone_tests/python_only_compile_rocm.sh
   - setup.py
   commands:
-  - bash standalone_tests/python_only_compile.sh
+  - bash standalone_tests/python_only_compile_rocm.sh
 
 - label: Basic Correctness Test # 20min
   timeout_in_minutes: 30
@@ -3189,10 +3188,10 @@ steps:
   agent_pool: mi355_1
   optional: true
   source_file_dependencies:
-  - tests/standalone_tests/python_only_compile.sh
+  - tests/standalone_tests/python_only_compile_rocm.sh
   - setup.py
   commands:
-  - bash standalone_tests/python_only_compile.sh
+  - bash standalone_tests/python_only_compile_rocm.sh
 
 - label: Basic Correctness Test # 20min
   timeout_in_minutes: 30
