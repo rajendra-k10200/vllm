@@ -73,6 +73,52 @@ target "test-rocm" {
   output   = ["type=docker"]
 }
 
+# Per-architecture test targets — build in parallel on separate agents to avoid
+# compiling expensive HIP kernels (e.g. rocm/attention.hip) for all 3 archs
+# sequentially. Each image only links for one architecture.
+# Usage: docker buildx bake -f docker/docker-bake-rocm.hcl test-rocm-all
+target "test-rocm-gfx90a" {
+  inherits = ["_common-rocm", "_labels"]
+  target   = "test"
+  args     = { ARG_PYTORCH_ROCM_ARCH = "gfx90a" }
+  tags     = ["rocm/vllm:test-gfx90a"]
+  output   = ["type=docker"]
+}
+
+target "test-rocm-gfx942" {
+  inherits = ["_common-rocm", "_labels"]
+  target   = "test"
+  args     = { ARG_PYTORCH_ROCM_ARCH = "gfx942" }
+  tags     = ["rocm/vllm:test-gfx942"]
+  output   = ["type=docker"]
+}
+
+target "test-rocm-gfx950" {
+  inherits = ["_common-rocm", "_labels"]
+  target   = "test"
+  args     = { ARG_PYTORCH_ROCM_ARCH = "gfx950" }
+  tags     = ["rocm/vllm:test-gfx950"]
+  output   = ["type=docker"]
+}
+
+group "test-rocm-all" {
+  targets = ["test-rocm-gfx90a", "test-rocm-gfx942", "test-rocm-gfx950"]
+}
+
+# Per-architecture CI targets — the ci-rocm.hcl overlay in ci-infra extends
+# these with cache-from/cache-to and registry push configuration.
+target "test-rocm-gfx90a-ci" {
+  inherits = ["test-rocm-gfx90a"]
+}
+
+target "test-rocm-gfx942-ci" {
+  inherits = ["test-rocm-gfx942"]
+}
+
+target "test-rocm-gfx950-ci" {
+  inherits = ["test-rocm-gfx950"]
+}
+
 target "final-rocm" {
   inherits = ["_common-rocm", "_labels"]
   target   = "final"

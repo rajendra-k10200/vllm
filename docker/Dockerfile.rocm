@@ -104,48 +104,14 @@ ONBUILD RUN git clone ${VLLM_REPO} \
 FROM fetch_vllm_${REMOTE_VLLM} AS fetch_vllm
 
 # -----------------------
-# HIP kernel compilation stage (csrc-build-rocm)
-#
-# Intentionally copies ONLY build-critical files (CMakeLists.txt, csrc/, cmake/)
-# so that Python-only changes to vllm/*.py do NOT invalidate this expensive layer.
-# BuildKit's registry cache (--cache-from ECR) reuses this layer across commits
-# whenever only Python code changed — turning a 2-hour HIP recompile into seconds.
-#
-# Note: only applies when REMOTE_VLLM=0 (default), so the build context
-# contains the vllm source. Release builds (REMOTE_VLLM=1) always compile fully.
-FROM base AS csrc-build-rocm
-ARG COMMON_WORKDIR
-WORKDIR ${COMMON_WORKDIR}/vllm
-# Copy only files HIP compilation depends on — vllm/**/*.py changes don't bust this
-COPY requirements/common.txt requirements/common.txt
-COPY requirements/rocm.txt requirements/rocm.txt
-COPY pyproject.toml setup.py CMakeLists.txt ./
-COPY cmake cmake/
-COPY csrc csrc/
-COPY vllm/envs.py vllm/envs.py
-COPY vllm/__init__.py vllm/__init__.py
-# Dummy version prevents git-state from busting the cache key on every commit
-ENV SETUPTOOLS_SCM_PRETEND_VERSION="0.0.0+csrc.build"
-RUN --mount=type=cache,target=/root/.cache/ccache \
-    --mount=type=cache,target=/root/.cache/uv \
-    uv pip install --system -r requirements/rocm.txt \
-    && MAX_JOBS="${MAX_JOBS:-$(nproc)}" python3 setup.py bdist_wheel --dist-dir=dist
-
-# -----------------------
 # vLLM build stages
 FROM fetch_vllm AS build_vllm
-ARG COMMON_WORKDIR
-# Re-use the pre-built HIP kernel wheel from csrc-build-rocm.
-# When VLLM_PRECOMPILED_WHEEL_LOCATION is set, setup.py extracts the compiled
-# .so files from this wheel instead of recompiling HIP kernels.
-# Python-only changes complete in minutes instead of hours.
-COPY --from=csrc-build-rocm ${COMMON_WORKDIR}/vllm/dist /precompiled-wheels
-ENV VLLM_SKIP_PRECOMPILED_VERSION_SUFFIX=1
+# Build vLLM wheel (setup.py auto-detects ccache/sccache in PATH)
 RUN --mount=type=cache,target=/root/.cache/ccache \
     --mount=type=cache,target=/root/.cache/uv \
     cd vllm \
     && uv pip install --system -r requirements/rocm.txt \
-    && export VLLM_PRECOMPILED_WHEEL_LOCATION=$(ls /precompiled-wheels/*.whl) \
+    && python3 setup.py clean --all \
     && MAX_JOBS="${MAX_JOBS:-$(nproc)}" python3 setup.py bdist_wheel --dist-dir=dist
 FROM scratch AS export_vllm
 ARG COMMON_WORKDIR

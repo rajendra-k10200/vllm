@@ -1,5 +1,6 @@
 group: Hardware - AMD Build
 steps:
+  # Image with all architectures
   - label: "AMD: :docker: build image"
     key: image-build-amd
     depends_on: []
@@ -23,4 +24,80 @@ steps:
         - exit_status: 128  # Git / network connectivity issues
           limit: 1
         - exit_status: 1    # Machine occasionally fails
+          limit: 1
+
+  # Per-architecture images
+  - label: "AMD: :docker: build image (gfx90a)"
+    key: image-build-amd-gfx90a
+    depends_on: []
+    device: amd_cpu
+    no_plugin: true
+    commands:
+      - bash .buildkite/scripts/ci-bake.sh test-rocm-gfx90a-ci
+    env:
+      DOCKER_BUILDKIT: "1"
+      IMAGE_TAG: "rocm/vllm-ci:${BUILDKITE_COMMIT}-gfx90a"
+      VLLM_BAKE_FILE: "docker/docker-bake-rocm.hcl"
+      CI_HCL_URL: "https://raw.githubusercontent.com/vllm-project/ci-infra/main/docker/ci-rocm.hcl"
+      PYTORCH_ROCM_ARCH: "gfx90a"
+    timeout_in_minutes: 600
+    retry:
+      automatic:
+        - exit_status: -1
+          limit: 1
+        - exit_status: -10
+          limit: 1
+        - exit_status: 128
+          limit: 1
+        - exit_status: 1
+          limit: 1
+
+  - label: "AMD: :docker: build image (gfx942)"
+    key: image-build-amd-gfx942
+    depends_on: []
+    device: amd_cpu
+    no_plugin: true
+    commands:
+      - bash .buildkite/scripts/ci-bake.sh test-rocm-gfx942-ci
+    env:
+      DOCKER_BUILDKIT: "1"
+      IMAGE_TAG: "rocm/vllm-ci:${BUILDKITE_COMMIT}-gfx942"
+      VLLM_BAKE_FILE: "docker/docker-bake-rocm.hcl"
+      CI_HCL_URL: "https://raw.githubusercontent.com/vllm-project/ci-infra/main/docker/ci-rocm.hcl"
+      PYTORCH_ROCM_ARCH: "gfx942"
+    timeout_in_minutes: 600
+    retry:
+      automatic:
+        - exit_status: -1
+          limit: 1
+        - exit_status: -10
+          limit: 1
+        - exit_status: 128
+          limit: 1
+        - exit_status: 1
+          limit: 1
+
+  - label: "AMD: :docker: build image (gfx950)"
+    key: image-build-amd-gfx950
+    depends_on: []
+    device: amd_cpu
+    no_plugin: true
+    commands:
+      - bash .buildkite/scripts/ci-bake.sh test-rocm-gfx950-ci
+    env:
+      DOCKER_BUILDKIT: "1"
+      IMAGE_TAG: "rocm/vllm-ci:${BUILDKITE_COMMIT}-gfx950"
+      VLLM_BAKE_FILE: "docker/docker-bake-rocm.hcl"
+      CI_HCL_URL: "https://raw.githubusercontent.com/vllm-project/ci-infra/main/docker/ci-rocm.hcl"
+      PYTORCH_ROCM_ARCH: "gfx950"
+    timeout_in_minutes: 600
+    retry:
+      automatic:
+        - exit_status: -1
+          limit: 1
+        - exit_status: -10
+          limit: 1
+        - exit_status: 128
+          limit: 1
+        - exit_status: 1
           limit: 1
