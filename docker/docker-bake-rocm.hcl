@@ -60,7 +60,7 @@ target "_labels" {
     "org.opencontainers.image.revision"    = COMMIT
   }
   annotations = [
-    "index,manifest:org.opencontainers.image.revision=${COMMIT}",
+    "manifest:org.opencontainers.image.revision=${COMMIT}",
   ]
 }
 
