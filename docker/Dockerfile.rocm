@@ -354,9 +354,9 @@ RUN --mount=type=bind,from=export_vllm,src=/,target=/install \
     --mount=type=cache,target=/root/.cache/pip \
     cd /install \
     && uv pip install --system -r requirements/rocm.txt \
-    && grep -v 'git+' requirements/rocm-test.txt > requirements/_rocm-test-nogit.txt \
-    && uv pip install --system -r requirements/_rocm-test-nogit.txt \
-    && rm requirements/_rocm-test-nogit.txt \
+    && grep -v 'git+' requirements/rocm-test.txt > /tmp/rocm-test-nogit.txt \
+    && cd requirements && uv pip install --system -r /tmp/rocm-test-nogit.txt && cd /install \
+    && rm /tmp/rocm-test-nogit.txt \
     && grep 'git+' requirements/rocm-test.txt > /tmp/git-reqs.txt \
     && pip install --no-deps -r /tmp/git-reqs.txt \
     && rm /tmp/git-reqs.txt \
