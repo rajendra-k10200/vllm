@@ -12,11 +12,9 @@
 #   docker buildx bake -f docker/docker-bake-rocm.hcl -f /tmp/ci-rocm.hcl test-rocm-ci
 
 variable "MAX_JOBS" {
-  # Empty string lets the Dockerfile fall back to $(nproc) via
-  # MAX_JOBS="${MAX_JOBS:-$(nproc)}" in each RUN step, which uses all
-  # available cores on whatever machine the build runs on.
+  # Cap parallelism to avoid OOM during linking on large machines.
   # Override with --set '*.args.max_jobs=8' for local builds on small machines.
-  default = ""
+  default = "64"
 }
 
 variable "PYTORCH_ROCM_ARCH" {
