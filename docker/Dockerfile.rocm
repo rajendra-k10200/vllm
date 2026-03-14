@@ -230,8 +230,11 @@ ARG DEEPEP_REPO="https://github.com/ROCm/DeepEP.git"
 ARG DEEPEP_NIC="cx7"
 
 # Build DeepEP wheel. DeepEP looks for rocshmem at ROCSHMEM_DIR (inherited from build_rocshmem).
+# DeepEP only supports gfx942 and gfx950 — override PYTORCH_ROCM_ARCH to avoid
+# the gfx90a in the default list causing a build failure.
 RUN --mount=type=cache,target=/root/.cache/ccache \
-    git clone ${DEEPEP_REPO} \
+    export PYTORCH_ROCM_ARCH="gfx942;gfx950" \
+ && git clone ${DEEPEP_REPO} \
  && cd DeepEP \
  && git checkout ${DEEPEP_BRANCH} \
  && MAX_JOBS="${MAX_JOBS:-$(nproc)}" python3 setup.py --variant rocm --nic ${DEEPEP_NIC} bdist_wheel --dist-dir=/app/deep_install
