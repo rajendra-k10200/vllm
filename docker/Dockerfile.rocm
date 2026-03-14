@@ -348,21 +348,16 @@ FROM base AS test
 
 RUN python3 -m pip install --upgrade pip && rm -rf /var/lib/apt/lists/*
 
-# Install vLLM using uv (inherited from base stage)
-# Note: No -U flag to avoid upgrading PyTorch ROCm to CUDA version
-# Note: rocm-test.txt contains a git+ URL (fastsafetensors) that uv cannot resolve;
-#       we install non-git requirements with uv and git+ requirements with pip separately.
+# Install vLLM dependencies and test requirements
 RUN --mount=type=bind,from=export_vllm,src=/,target=/install \
     --mount=type=cache,target=/root/.cache/uv \
-    --mount=type=cache,target=/root/.cache/pip \
     cd /install \
     && uv pip install --system -r requirements/rocm.txt \
-    && grep -v 'git+' requirements/rocm-test.txt > /tmp/rocm-test-nogit.txt \
-    && cd requirements && uv pip install --system -r /tmp/rocm-test-nogit.txt && cd /install \
-    && rm /tmp/rocm-test-nogit.txt \
-    && grep 'git+' requirements/rocm-test.txt > /tmp/git-reqs.txt \
-    && pip install --no-deps -r /tmp/git-reqs.txt \
-    && rm /tmp/git-reqs.txt \
+    && if grep -q 'git+' requirements/rocm-test.txt; then \
+           pip install -r requirements/rocm-test.txt; \
+       else \
+           uv pip install --system -r requirements/rocm-test.txt; \
+       fi \
     && pip uninstall -y vllm \
     && uv pip install --system *.whl
 
