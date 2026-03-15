@@ -220,6 +220,9 @@ RUN --mount=type=cache,target=/root/.cache/ccache \
     -DROCM_PATH=/opt/rocm \
     -DCMAKE_POSITION_INDEPENDENT_CODE=ON \
     -DUSE_EXTERNAL_MPI=OFF \
+    -DAMDGPU_TARGETS="${PYTORCH_ROCM_ARCH}" \
+    -DBUILD_TESTS=OFF \
+    -DBUILD_EXAMPLES=OFF \
  && make -j$(nproc) \
  && make install
 
