@@ -380,12 +380,16 @@ RUN --mount=type=bind,from=build_deepep,src=/app/deep_install,target=/deep_insta
 # Copy rocshmem runtime libraries
 COPY --from=build_rocshmem /opt/rocshmem /opt/rocshmem
 
-# RIXL/MoRIIO runtime dependencies (RDMA userspace libraries)
-RUN apt-get update -q -y && apt-get install -q -y \
+# RDMA userspace libraries (RIXL/MoRIIO runtime) + FFmpeg dev libs (torchcodec
+# source builds at test time). Combined into one apt-get to avoid a redundant
+# apt-get update round-trip.
+RUN apt-get update -q -y && apt-get install -q -y --no-install-recommends \
     librdmacm1 \
     libibverbs1 \
     ibverbs-providers \
     ibverbs-utils \
+    pkg-config ffmpeg libavcodec-dev libavformat-dev libavutil-dev \
+    libswscale-dev libavdevice-dev libavfilter-dev libswresample-dev \
     && rm -rf /var/lib/apt/lists/*
 
 WORKDIR /vllm-workspace
@@ -396,13 +400,6 @@ COPY --from=build_vllm ${COMMON_WORKDIR}/vllm /vllm-workspace
 RUN --mount=type=cache,target=/root/.cache/uv \
     cd /vllm-workspace \
     && uv pip install --system -e tests/vllm_test_utils pytest-shard
-
-# Pre-install FFmpeg dev libs so torchcodec can be built from source at test
-# time without apt-get update (saves ~10s per whisper/audio test step).
-RUN apt-get update -q -y && apt-get install -q -y --no-install-recommends \
-    pkg-config ffmpeg libavcodec-dev libavformat-dev libavutil-dev \
-    libswscale-dev libavdevice-dev libavfilter-dev libswresample-dev \
-    && rm -rf /var/lib/apt/lists/*
 
 # enable fast downloads from hf (for testing)
 RUN --mount=type=cache,target=/root/.cache/uv \

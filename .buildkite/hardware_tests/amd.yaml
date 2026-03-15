@@ -1,7 +1,9 @@
 group: Hardware - AMD Build
 steps:
-  # Image with all architectures
-  - label: "AMD: :docker: build image"
+  # Fat multi-arch image - only auto-runs on main (cache warming / release).
+  # On PR builds, the Jinja template gates this behind a manual block step.
+  # This YAML is the source-of-truth for step shape; the template adds the block logic.
+  - label: "AMD: :docker: build image (all archs)"
     key: image-build-amd
     depends_on: []
     device: amd_cpu
