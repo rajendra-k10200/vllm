@@ -45,8 +45,10 @@ ENV UV_INDEX_STRATEGY="unsafe-best-match"
 ENV UV_LINK_MODE=copy
 # ccache directory — persisted across layer rebuilds via --mount=type=cache
 ENV CCACHE_DIR=/root/.cache/ccache
-# Compilation parallelism — overridable via --build-arg max_jobs=N; falls back to nproc
-ARG max_jobs
+# Compilation parallelism — overridable via --build-arg max_jobs=N.
+# Default to 64 to avoid race conditions with hipify at very high core counts
+# (e.g. 256-core machines where -j=256 can start compiling before hipify finishes).
+ARG max_jobs=64
 ENV MAX_JOBS=${max_jobs}
 
 # Install sccache if USE_SCCACHE is enabled (for release builds)
