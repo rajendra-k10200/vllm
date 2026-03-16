@@ -359,6 +359,8 @@ class Attention(nn.Module, AttentionLayerBase):
         _init_kv_cache_quant(self, quant_config, prefix)
 
         # for attn backends supporting query quantization
+        # Only FP8 KV cache benefits from FP8 query quantization.
+        # NVFP4 dequantizes to BF16 inline, so queries stay in BF16.
         self.query_quant = None
         if self.impl.supports_quant_query_input and self.kv_cache_dtype.startswith(
             "fp8"
@@ -479,12 +481,36 @@ class Attention(nn.Module, AttentionLayerBase):
                 )
 
     def calc_kv_scales(self, query, key, value):
+        if self.kv_cache_dtype == "nvfp4":
+            # NVFP4 global scale: maps data range so block scales (FP8 E4M3,
+            # max ~448) can handle the remaining dynamic range.
+            # global_sf = absmax / (FP4_MAX * FP8_E4M3_MAX)
+            FP4_MAX = 6.0
+            FP8_E4M3_MAX = 448.0
+            k_absmax = torch.abs(key).max()
+            v_absmax = torch.abs(value).max()
+            k_sf = torch.where(
+                k_absmax > 0,
+                k_absmax / (FP4_MAX * FP8_E4M3_MAX),
+                torch.ones_like(k_absmax),
+            )
+            v_sf = torch.where(
+                v_absmax > 0,
+                v_absmax / (FP4_MAX * FP8_E4M3_MAX),
+                torch.ones_like(v_absmax),
+            )
+            self._k_scale.copy_(k_sf)
+            self._v_scale.copy_(v_sf)
+            self._k_scale_float = self._k_scale.item()
+            self._v_scale_float = self._v_scale.item()
+        else:
+            # FP8 / INT8: original per-tensor scale behaviour
+            self._k_scale.copy_(torch.abs(key).max() / self.k_range)
+            self._v_scale.copy_(torch.abs(value).max() / self.v_range)
+            self._k_scale_float = self._k_scale.item()
+            self._v_scale_float = self._v_scale.item()
         self._q_scale.copy_(torch.abs(query).max() / self.q_range)
-        self._k_scale.copy_(torch.abs(key).max() / self.k_range)
-        self._v_scale.copy_(torch.abs(value).max() / self.v_range)
         self._q_scale_float = self._q_scale.item()
-        self._k_scale_float = self._k_scale.item()
-        self._v_scale_float = self._v_scale.item()
         # We only calculate the scales once
         self.calculate_kv_scales = False
 
@@ -528,6 +554,7 @@ class Attention(nn.Module, AttentionLayerBase):
                 head_size=self.head_size,
                 dtype=self.kv_cache_torch_dtype,
                 sliding_window=self.sliding_window,
+                cache_dtype_str=self.kv_cache_dtype,
             )
         else:
             return FullAttentionSpec(
@@ -536,6 +563,7 @@ class Attention(nn.Module, AttentionLayerBase):
                 head_size=self.head_size,
                 head_size_v=self.head_size_v,
                 dtype=self.kv_cache_torch_dtype,
+                cache_dtype_str=self.kv_cache_dtype,
             )
 
 
