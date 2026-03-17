@@ -86,7 +86,19 @@ def get_mxfp4_backend_with_lora() -> Mxfp4Backend:
     """
     Not all MXFP4 backends support LoRA. Select backends that are known to
     have LoRA support.
+
+    On ROCm (MI300X/MI325X/MI355X), the Triton backend supports LoRA via
+    UnfusedOAITritonExperts. The CK backend is monolithic and does not
+    support the modular kernel path required for LoRA.
     """
+    if current_platform.is_rocm():
+        if has_triton_kernels():
+            logger.info_once(
+                "[get_mxfp4_backend_with_lora] Using Triton backend on ROCm"
+            )
+            return Mxfp4Backend.TRITON
+        return Mxfp4Backend.NONE
+
     if not current_platform.is_cuda():
         return Mxfp4Backend.NONE
 
