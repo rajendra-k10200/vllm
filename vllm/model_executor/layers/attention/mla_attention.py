@@ -550,10 +550,16 @@ class MLAAttention(nn.Module, AttentionLayerBase):
     ) -> torch.Tensor:
         assert output is not None, "Output tensor must be provided."
 
-        if output_scale is not None or output_block_scale is not None:
-            raise NotImplementedError(
-                "fused output quantization is not yet supported for MLA"
-            )
+        needs_quant = output_scale is not None or output_block_scale is not None
+        if needs_quant:
+            # The fusion pass has allocated output with quantized dtype
+            # (FP8 or uint8 for FP4). We can't write BF16 into it directly,
+            # so we swap in a temp BF16 buffer for computation, then quantize
+            # into the real output at the end.
+            quant_output = output
+            quant_output_padded = output
+            bf16_shape = (output.shape[0], self.num_heads * self.v_head_dim)
+            output = torch.empty(bf16_shape, dtype=q.dtype, device=output.device)
 
         if attn_metadata is None:
             # During the profile run try to simulate to worse case output size
@@ -572,6 +578,8 @@ class MLAAttention(nn.Module, AttentionLayerBase):
             # The zero fill is required when used with DP + EP
             # to ensure all ranks within a DP group compute the
             # same expert outputs.
+            if needs_quant:
+                return quant_output.fill_(0)
             return output.fill_(0)
 
         if self.impl.dcp_world_size == -1:
@@ -617,6 +625,12 @@ class MLAAttention(nn.Module, AttentionLayerBase):
                 output=output[num_mqa_tokens:],
             )
 
+        mqa_fused = False
+        _is_per_group_fp8 = (
+            output_block_scale is not None
+            and output_scale is None
+            and output_block_scale.dtype == torch.float32
+        )
         if num_mqa_tokens > 0:
             mqa_q = q[:num_mqa_tokens]
             mqa_output_slice = output[:num_mqa_tokens]
@@ -710,7 +724,114 @@ class MLAAttention(nn.Module, AttentionLayerBase):
                     )
 
             # v_up projection
-            self._v_up_proj(attn_out, out=mqa_output_slice)
+            # For FP8 quant on the decode path, fuse quant into BMM
+            if (
+                needs_quant
+                and _is_per_group_fp8
+                and not self.is_aiter_triton_fp4_bmm_enabled
+                and not self.is_aiter_triton_fp8_bmm_enabled
+            ):
+                # Per-group dynamic FP8 fused path
+                assert output_block_scale is not None
+                self._v_up_proj(
+                    attn_out,
+                    out=mqa_output_slice,
+                    quant_output=quant_output[:num_mqa_tokens],
+                    output_group_scale=output_block_scale[:num_mqa_tokens],
+                )
+                mqa_fused = True
+            elif (
+                needs_quant
+                and output_block_scale is None
+                and not self.is_aiter_triton_fp4_bmm_enabled
+                and not self.is_aiter_triton_fp8_bmm_enabled
+            ):
+                # Static per-tensor FP8 fused path
+                self._v_up_proj(
+                    attn_out,
+                    out=mqa_output_slice,
+                    output_scale=output_scale,
+                    quant_output=quant_output[:num_mqa_tokens],
+                )
+                mqa_fused = True
+            else:
+                self._v_up_proj(attn_out, out=mqa_output_slice)
+                mqa_fused = False
+
+        if needs_quant:
+            if num_mqa_tokens > 0 and mqa_fused:
+                # MQA decode path was already fused — only need to handle
+                # the MHA prefill portion if it exists.
+                if num_mha_tokens > 0:
+                    mha_actual = output[num_mqa_tokens:num_actual_toks].reshape(
+                        -1, self.num_heads * self.v_head_dim
+                    )
+                    mha_quant = quant_output[num_mqa_tokens:num_actual_toks].reshape(
+                        -1, self.num_heads * self.v_head_dim
+                    )
+                    if _is_per_group_fp8:
+                        # Per-group dynamic FP8 for MHA portion
+                        assert output_block_scale is not None
+                        mha_scales = output_block_scale[num_mqa_tokens:num_actual_toks]
+                        fp8_info = torch.finfo(quant_output.dtype)
+                        torch.ops._C.per_token_group_fp8_quant(
+                            mha_actual,
+                            mha_quant,
+                            mha_scales,
+                            self.v_head_dim,
+                            1e-12,
+                            fp8_info.min,
+                            fp8_info.max,
+                            False,
+                            False,
+                            False,
+                        )
+                    else:
+                        torch.ops._C.static_scaled_fp8_quant(
+                            mha_quant, mha_actual, output_scale
+                        )
+            else:
+                # Fallback: quantize the full output (both MQA and MHA)
+                actual = output[:num_actual_toks].reshape(
+                    -1, self.num_heads * self.v_head_dim
+                )
+                if output_block_scale is not None and _is_per_group_fp8:
+                    # Per-group dynamic FP8 quantization
+                    quant_actual = quant_output[:num_actual_toks].reshape(
+                        -1, self.num_heads * self.v_head_dim
+                    )
+                    fp8_info = torch.finfo(quant_output.dtype)
+                    torch.ops._C.per_token_group_fp8_quant(
+                        actual,
+                        quant_actual,
+                        output_block_scale[:num_actual_toks],
+                        self.v_head_dim,
+                        1e-12,
+                        fp8_info.min,
+                        fp8_info.max,
+                        False,
+                        False,
+                        False,
+                    )
+                elif output_block_scale is not None:
+                    # NVFP4: two FP4 values packed into one uint8
+                    from vllm._custom_ops import scaled_fp4_quant
+
+                    fp4_data, fp4_scales = scaled_fp4_quant(actual, output_scale)
+                    quant_output[:num_actual_toks].copy_(
+                        fp4_data.view(quant_output[:num_actual_toks].shape)
+                    )
+                    output_block_scale.copy_(fp4_scales)
+                else:
+                    # Static FP8 quantization
+                    quant_actual = quant_output[:num_actual_toks].reshape(
+                        -1, self.num_heads * self.v_head_dim
+                    )
+                    torch.ops._C.static_scaled_fp8_quant(
+                        quant_actual, actual, output_scale
+                    )
+            return quant_output_padded
+
         return output_padded
 
     def process_weights_after_loading(self, act_dtype: torch.dtype):
@@ -850,9 +971,33 @@ class MLAAttention(nn.Module, AttentionLayerBase):
             cache_dtype_str=vllm_config.cache_config.cache_dtype,
         )
 
-    def _v_up_proj(self, x: torch.Tensor, out: torch.Tensor):
+    def _v_up_proj(
+        self,
+        x: torch.Tensor,
+        out: torch.Tensor,
+        output_scale: torch.Tensor | None = None,
+        quant_output: torch.Tensor | None = None,
+        output_group_scale: torch.Tensor | None = None,
+    ):
         # Convert from (B, N, L) to (N, B, L)
         x = x.view(-1, self.num_heads, self.kv_lora_rank).transpose(0, 1)
+
+        # Fused BMM + per-group dynamic FP8 quant path
+        if output_group_scale is not None and quant_output is not None:
+            from vllm.kernels.triton.ops.bmm_fp8_quant import (
+                bmm_fp8_group_quant,
+            )
+
+            bmm_fp8_group_quant(x, self.W_UV, quant_output, output_group_scale)
+            return
+
+        # Fused BMM + static per-tensor FP8 quant path
+        if output_scale is not None and quant_output is not None:
+            from vllm.kernels.triton.ops.bmm_fp8_quant import bmm_fp8_quant
+
+            bmm_fp8_quant(x, self.W_UV, output_scale, quant_output)
+            return
+
         out = out.view(-1, self.num_heads, self.v_head_dim)
         if self.is_aiter_triton_fp4_bmm_enabled:
             out = rocm_aiter_ops.batched_gemm_a16wfp4(
@@ -2056,6 +2201,19 @@ class MLACommonImpl(MLAAttentionImpl[M], Generic[M]):
     NOTE: Please read the comment at the top of the file before trying to
     understand this class
     """
+
+    def fused_output_quant_supported(self, quant_key):
+        from vllm.model_executor.layers.quantization.utils.quant_utils import (
+            kFp8Dynamic128Sym,
+            kFp8StaticTensorSym,
+            kNvfp4Dynamic,
+        )
+
+        return quant_key in (
+            kFp8StaticTensorSym,
+            kFp8Dynamic128Sym,
+            kNvfp4Dynamic,
+        )
 
     def __init__(
         self,
