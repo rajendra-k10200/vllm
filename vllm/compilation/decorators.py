@@ -42,6 +42,11 @@ try:
 except Exception:
     pass
 
+# min/max bounds support landed in PyTorch 2.12 (#176313)
+_SUPPORTS_MIN_MAX = is_torch_equal_or_newer("2.12.0.dev")
+
+_BATCH_SHAPE_IDS = {"b"}
+
 if TYPE_CHECKING:
     # Only added on nightly/2.10 so wrap
     try:
@@ -385,12 +390,24 @@ def _support_torch_compile(
     def _mark_dynamic_inputs(
         mod: type[_T], ds_type: DynamicShapesType, *args: Any, **kwargs: Any
     ) -> None:
+        # Get max batch size for unbacked symint bounds.
+        # This lets Inductor use 32-bit indexing and fewer DeviceGuard
+        # blocks, matching the backed symint codegen quality.
+        max_num_batched_tokens = mod.vllm_config.scheduler_config.max_num_batched_tokens
+
         def mark_dynamic(
             arg: torch.Tensor, dim_shape_pairs: list[tuple[int, str | None]]
         ) -> None:
             if ds_type == DynamicShapesType.UNBACKED:
                 if is_torch_equal_or_newer("2.10.0"):
                     for dim, shape_id in dim_shape_pairs:
+                        # Build optional min/max bounds for batch dims
+                        bounds: dict[str, int] = {}
+                        if _SUPPORTS_MIN_MAX and shape_id in _BATCH_SHAPE_IDS:
+                            bounds = {
+                                "min": 1,
+                                "max": max_num_batched_tokens,
+                            }
                         # Call mark_unbacked with or without shape_id based on support
                         if _SUPPORTS_SHAPE_ID and shape_id is not None:
                             torch._dynamo.decorators.mark_unbacked(
@@ -398,10 +415,14 @@ def _support_torch_compile(
                                 dim,
                                 hint_override=arg.size()[dim],
                                 shape_id=shape_id,
+                                **bounds,
                             )
                         else:
                             torch._dynamo.decorators.mark_unbacked(
-                                arg, dim, hint_override=arg.size()[dim]
+                                arg,
+                                dim,
+                                hint_override=arg.size()[dim],
+                                **bounds,
                             )
                 else:
                     # For older versions, we can't use hint_override or shape_id
