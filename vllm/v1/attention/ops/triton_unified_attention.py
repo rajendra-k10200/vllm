@@ -11,15 +11,16 @@ import torch
 
 from vllm.logger import init_logger
 from vllm.model_executor.layers.batch_invariant import vllm_is_batch_invariant
+from vllm.model_executor.layers.quantization.utils.fp8_utils import (
+    FP8_QUANT_EPS as _FP8_QUANT_EPS,
+)
 from vllm.platforms import current_platform
 from vllm.triton_utils import tl, triton
 
 logger = init_logger(__name__)
 is_batch_invariant = vllm_is_batch_invariant()
 float8_info = torch.finfo(current_platform.fp8_dtype())
-# Minimum scale to avoid division by zero in per-group FP8 quantization.
-# Matches the eps used by per_token_group_fp8_quant (fp8_utils.py).
-FP8_QUANT_EPS = tl.constexpr(1e-10)
+FP8_QUANT_EPS = tl.constexpr(_FP8_QUANT_EPS)
 
 
 @triton.jit
