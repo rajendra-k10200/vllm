@@ -243,6 +243,9 @@ class DefaultMoERunner(MoERunner):
 
         # Needed for string -> FusedMoE layer lookup in custom ops.
         self.layer_name = layer.layer_name
+        self.fast_moe_cold_start = bool(
+            layer.vllm_config.compilation_config.fast_moe_cold_start
+        )
 
         self.moe_forward = self._select_forward(layer)
 
@@ -273,7 +276,10 @@ class DefaultMoERunner(MoERunner):
         if envs.VLLM_FUSED_MOE_USE_DIRECT_CALL is not None:
             return envs.VLLM_FUSED_MOE_USE_DIRECT_CALL
 
-        return True
+        # On torch < 2.11, fast_moe_cold_start relies on the opaque
+        # vllm::moe_forward* wrappers to keep layer names out of the graph.
+        requires_opaque_moe_forward = not HAS_OPAQUE_TYPE and self.fast_moe_cold_start
+        return not requires_opaque_moe_forward
 
     @property
     def use_dp_chunking(self) -> bool:
