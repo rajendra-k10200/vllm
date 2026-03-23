@@ -273,12 +273,23 @@ class DefaultMoERunner(MoERunner):
             # DP+EP still requires the opaque custom op path.
             return False
 
+        # Keep layer names opaque to preserve cross-layer graph reuse under
+        # torch.compile. On older torch versions, fast_moe_cold_start relies on
+        # the same custom-op indirection to avoid baking layer-name strings into
+        # the graph.
+        requires_opaque_moe_forward = HAS_OPAQUE_TYPE or self.fast_moe_cold_start
+
         if envs.VLLM_FUSED_MOE_USE_DIRECT_CALL is not None:
+            if envs.VLLM_FUSED_MOE_USE_DIRECT_CALL and requires_opaque_moe_forward:
+                logger.warning_once(
+                    "Ignoring VLLM_FUSED_MOE_USE_DIRECT_CALL=1 because "
+                    "torch.compile requires opaque MoE layer names in this "
+                    "configuration.",
+                    scope="local",
+                )
+                return False
             return envs.VLLM_FUSED_MOE_USE_DIRECT_CALL
 
-        # On torch < 2.11, fast_moe_cold_start relies on the opaque
-        # vllm::moe_forward* wrappers to keep layer names out of the graph.
-        requires_opaque_moe_forward = not HAS_OPAQUE_TYPE and self.fast_moe_cold_start
         return not requires_opaque_moe_forward
 
     @property
