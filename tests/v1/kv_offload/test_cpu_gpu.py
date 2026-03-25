@@ -34,7 +34,7 @@ NUM_LAYERS = [4]
 DTYPES = [torch.bfloat16]
 SEEDS = [0]
 DEVICE_TYPE = current_platform.device_type
-CUDA_DEVICES = [f"{DEVICE_TYPE}:0"]
+DEVICES = [f"{DEVICE_TYPE}:0"]
 NUM_MAPPINGS = [3]
 
 
@@ -50,7 +50,7 @@ NUM_MAPPINGS = [3]
 @pytest.mark.parametrize("num_layers", NUM_LAYERS)
 @pytest.mark.parametrize("dtype", DTYPES)
 @pytest.mark.parametrize("seed", SEEDS)
-@pytest.mark.parametrize("device", CUDA_DEVICES)
+@pytest.mark.parametrize("device", DEVICES)
 @torch.inference_mode()
 def test_transfer(
     default_vllm_config,
