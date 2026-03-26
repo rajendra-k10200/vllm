@@ -356,19 +356,16 @@ COPY --from=build_vllm_wheel_release ${COMMON_WORKDIR}/vllm/vllm/v1 /vllm_v1
 # these slow layers from scratch every commit.
 FROM base AS ci_base
 
-# Install RIXL wheel (pre-built in build_rixl stage)
+# Install RIXL + DeepEP wheels (pre-built in earlier stages)
 RUN --mount=type=bind,from=build_rixl,src=/app/install,target=/rixl_install \
-    uv pip install --system /rixl_install/*.whl
-
-# Install DeepEP wheel (pre-built in build_deepep stage)
-RUN --mount=type=bind,from=build_deepep,src=/app/deep_install,target=/deep_install \
-    uv pip install --system /deep_install/*.whl
+    --mount=type=bind,from=build_deepep,src=/app/deep_install,target=/deep_install \
+    uv pip install --system /rixl_install/*.whl /deep_install/*.whl
 
 # Copy rocshmem runtime libraries
 COPY --from=build_rocshmem /opt/rocshmem /opt/rocshmem
 
-# RDMA userspace libraries (RIXL/MoRIIO runtime) + FFmpeg dev libs (torchcodec).
-# Combined into one apt-get to avoid a redundant apt-get update round-trip.
+# RDMA userspace libraries (RIXL/MoRIIO runtime) + FFmpeg dev libs (torchcodec
+# links against libav* at runtime, so the -dev packages must stay installed).
 RUN apt-get update -q -y && apt-get install -q -y --no-install-recommends \
     librdmacm1 \
     libibverbs1 \
@@ -379,31 +376,24 @@ RUN apt-get update -q -y && apt-get install -q -y --no-install-recommends \
     && rm -rf /var/lib/apt/lists/*
 
 # Install torchcodec from source (ROCm/torch version mismatch prevents PyPI install).
-# Pre-building here avoids rebuilding it on every per-PR test image.
 COPY tools/install_torchcodec_rocm.sh /tmp/install_torchcodec.sh
 RUN bash /tmp/install_torchcodec.sh \
     && rm /tmp/install_torchcodec.sh \
-    && apt-get clean \
-    && rm -rf /var/lib/apt/lists/*
+    && apt-get clean && rm -rf /var/lib/apt/lists/*
 
-# Stable test tooling that doesn't depend on the vLLM wheel
+# hf_transfer for fast model downloads (pytest-shard is in rocm-test.txt lockfile)
 RUN --mount=type=cache,target=/root/.cache/uv \
-    uv pip install --system hf_transfer pytest-shard
+    uv pip install --system hf_transfer
 ENV HF_HUB_ENABLE_HF_TRANSFER=1
 
-# Pre-install vLLM runtime + test dependencies (stable between PRs).
+# Pre-install vLLM test dependencies (stable between PRs).
+# rocm-test.txt is a fully-resolved lockfile (no relative -r includes).
 # The per-PR test stage re-runs the same install, but uv resolves in <100ms
 # because 99% of packages are already present from ci_base.
-COPY requirements/rocm.txt /tmp/rocm-reqs.txt
 COPY requirements/rocm-test.txt /tmp/rocm-test-reqs.txt
 RUN --mount=type=cache,target=/root/.cache/uv \
-    uv pip install --system -r /tmp/rocm-reqs.txt \
-    && if grep -q 'git+' /tmp/rocm-test-reqs.txt; then \
-           pip install -r /tmp/rocm-test-reqs.txt; \
-       else \
-           uv pip install --system -r /tmp/rocm-test-reqs.txt; \
-       fi \
-    && rm /tmp/rocm-reqs.txt /tmp/rocm-test-reqs.txt
+    uv pip install --system -r /tmp/rocm-test-reqs.txt \
+    && rm /tmp/rocm-test-reqs.txt
 
 # Suppress MIOpen 3D convolution performance regressions
 # See: https://github.com/pytorch/pytorch/issues/169857
@@ -415,17 +405,12 @@ ENV MIOPEN_DEBUG_CONV_GEMM=0
 # Only rebuilds vLLM wheel + workspace, which change every PR.
 FROM ${CI_BASE_IMAGE} AS test
 
-# Install vLLM dependencies and test requirements
+# Install the vLLM wheel.
+# Runtime + test deps are already in ci_base (rocm-test.txt lockfile is
+# compiled with -c rocm.txt, so all runtime packages are covered).
 RUN --mount=type=bind,from=export_vllm,src=/,target=/install \
     --mount=type=cache,target=/root/.cache/uv \
     cd /install \
-    && uv pip install --system -r requirements/rocm.txt \
-    && if grep -q 'git+' requirements/rocm-test.txt; then \
-           pip install -r requirements/rocm-test.txt; \
-       else \
-           uv pip install --system -r requirements/rocm-test.txt; \
-       fi \
-    && pip uninstall -y vllm \
     && uv pip install --system *.whl
 
 # Store the vLLM wheel in the image for python_only_compile_rocm.sh.

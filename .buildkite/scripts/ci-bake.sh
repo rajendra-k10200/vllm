@@ -37,7 +37,7 @@
 set -euo pipefail
 
 # Check if image already exists (skip build if it does)
-if [[ -n "${IMAGE_TAG:-}" ]]; then
+if [[ -n "${IMAGE_TAG:-}" && "${FORCE_BUILD:-0}" != "1" ]]; then
     echo "--- :mag: Checking if image exists"
     if docker manifest inspect "${IMAGE_TAG}" >/dev/null 2>&1; then
         echo "Image already exists: ${IMAGE_TAG}"
