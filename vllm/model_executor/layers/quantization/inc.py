@@ -345,7 +345,7 @@ class INCConfig(QuantizationConfig):
                 )
         else:
             use_marlin = False
-        from vllm.model_executor.layers.quantization.gptq_marlin import (
+        from vllm.model_executor.layers.quantization.auto_gptq import (
             GPTQMarlinConfig,
             GPTQMarlinLinearMethod,
             GPTQMarlinMoEMethod,

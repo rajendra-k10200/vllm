@@ -15,7 +15,7 @@ from vllm.model_executor.layers.vocab_parallel_embedding import (
 )
 
 if TYPE_CHECKING:
-    from ..gptq_marlin import GPTQMarlinConfig
+    from ..auto_gptq import GPTQMarlinConfig
 else:
     GPTQMarlinConfig = object
 

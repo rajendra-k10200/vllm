@@ -913,6 +913,7 @@ class ModelConfig:
             # of preference (this is particularly important for GPTQ).
             overrides = [
                 "awq_marlin",
+                "auto_gptq",
                 "inc",
                 "moe_wna16",
                 "modelopt",
