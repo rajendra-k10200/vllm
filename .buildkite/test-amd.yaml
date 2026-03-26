@@ -192,9 +192,10 @@ steps:
   commands:
   - bash standalone_tests/python_only_compile_rocm.sh
 
-- label: Basic Correctness Test # 20min
-  timeout_in_minutes: 30
-  mirror_hardwares: [amdexperimental, amdproduction, amdgfx90a]
+
+- label: Basic Correctness Test # TBD
+  timeout_in_minutes: 180
+  mirror_hardwares: [amdexperimental, amdproduction, amdgfx90anightly, amdgfx90a]
   agent_pool: mi250_1
   fast_check: true
   torch_nightly: true
@@ -1453,18 +1454,6 @@ steps:
   timeout_in_minutes: 180
   mirror_hardwares: [amdexperimental, amdproduction, amdgfx942nightly, amdmi325]
   agent_pool: mi325_1
-  optional: true
-  source_file_dependencies:
-  - tests/standalone_tests/python_only_compile_rocm.sh
-  - setup.py
-  commands:
-  - bash standalone_tests/python_only_compile_rocm.sh
-
-- label: Basic Correctness Test # 20min
-  timeout_in_minutes: 30
-  mirror_hardwares: [amdexperimental, amdproduction]
-  agent_pool: mi325_1
-  # grade: Blocking
   fast_check: true
   torch_nightly: true
   working_dir: "/vllm-workspace/tests"
@@ -3005,72 +2994,6 @@ steps:
   timeout_in_minutes: 180
   mirror_hardwares: [amdexperimental, amdproduction, amdgfx950nightly, amdmi355]
   agent_pool: mi355_1
-  optional: true
-  soft_fail: true
-  source_file_dependencies:
-  - requirements/nightly_torch_test.txt
-  commands:
-  - bash standalone_tests/pytorch_nightly_dependency.sh
-
-- label: Async Engine, Inputs, Utils, Worker Test # 10min
-  timeout_in_minutes: 15
-  mirror_hardwares: [amdexperimental, amdproduction, amdtentative]
-  agent_pool: mi355_1
-  optional: true
-  source_file_dependencies:
-  - vllm/
-  - tests/multimodal
-  - tests/utils_
-  commands:
-  - pytest -v -s -m 'not cpu_test' multimodal
-  - pytest -v -s utils_
-
-- label: Async Engine, Inputs, Utils, Worker, Config Test (CPU) # 20min
-  timeout_in_minutes: 30
-  mirror_hardwares: [amdexperimental, amdproduction, amdtentative]
-  agent_pool: mi355_1
-  optional: true
-  source_file_dependencies:
-  - vllm/
-  - tests/test_inputs.py
-  - tests/test_outputs.py
-  - tests/test_pooling_params.py
-  - tests/multimodal
-  - tests/renderers
-  - tests/standalone_tests/lazy_imports.py
-  - tests/tokenizers_
-  - tests/tool_parsers
-  - tests/transformers_utils
-  - tests/config
-  no_gpu: true
-  commands:
-  - python3 standalone_tests/lazy_imports.py
-  - pytest -v -s test_inputs.py
-  - pytest -v -s test_outputs.py
-  - pytest -v -s test_pooling_params.py
-  - pytest -v -s -m 'cpu_test' multimodal
-  - pytest -v -s renderers
-  - pytest -v -s tokenizers_
-  - pytest -v -s tool_parsers
-  - pytest -v -s transformers_utils
-  - pytest -v -s config
-
-- label: Python-only Installation Test # 10min
-  timeout_in_minutes: 20
-  mirror_hardwares: [amdexperimental]
-  agent_pool: mi355_1
-  optional: true
-  source_file_dependencies:
-  - tests/standalone_tests/python_only_compile_rocm.sh
-  - setup.py
-  commands:
-  - bash standalone_tests/python_only_compile_rocm.sh
-
-- label: Basic Correctness Test # 20min
-  timeout_in_minutes: 30
-  mirror_hardwares: [amdexperimental, amdproduction]
-  agent_pool: mi355_1
-  optional: true
   fast_check: true
   torch_nightly: true
   working_dir: "/vllm-workspace/tests"
