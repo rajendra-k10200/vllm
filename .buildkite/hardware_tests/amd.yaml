@@ -9,12 +9,16 @@ steps:
     device: amd_cpu
     no_plugin: true
     commands:
+      - docker pull rocm/vllm-dev:ci_base
       - bash .buildkite/scripts/ci-bake.sh test-rocm-ci
     env:
       DOCKER_BUILDKIT: "1"
       IMAGE_TAG: "rocm/vllm-ci:${BUILDKITE_COMMIT}"
       VLLM_BAKE_FILE: "docker/docker-bake-rocm.hcl"
       CI_HCL_URL: "https://raw.githubusercontent.com/vllm-project/ci-infra/main/docker/ci-rocm.hcl"
+      CI_BASE_IMAGE: "rocm/vllm-dev:ci_base"
+      REMOTE_VLLM: "1"
+      VLLM_BRANCH: "${BUILDKITE_COMMIT}"
       PYTORCH_ROCM_ARCH: "gfx90a;gfx942;gfx950"
     timeout_in_minutes: 600
     retry:
@@ -35,12 +39,16 @@ steps:
     device: amd_cpu
     no_plugin: true
     commands:
+      - docker pull rocm/vllm-dev:ci_base
       - bash .buildkite/scripts/ci-bake.sh test-rocm-gfx90a-ci
     env:
       DOCKER_BUILDKIT: "1"
       IMAGE_TAG: "rocm/vllm-ci:${BUILDKITE_COMMIT}-gfx90a"
       VLLM_BAKE_FILE: "docker/docker-bake-rocm.hcl"
       CI_HCL_URL: "https://raw.githubusercontent.com/vllm-project/ci-infra/main/docker/ci-rocm.hcl"
+      CI_BASE_IMAGE: "rocm/vllm-dev:ci_base"
+      REMOTE_VLLM: "1"
+      VLLM_BRANCH: "${BUILDKITE_COMMIT}"
       PYTORCH_ROCM_ARCH: "gfx90a"
     timeout_in_minutes: 600
     retry:
@@ -60,12 +68,16 @@ steps:
     device: amd_cpu
     no_plugin: true
     commands:
+      - docker pull rocm/vllm-dev:ci_base
       - bash .buildkite/scripts/ci-bake.sh test-rocm-gfx942-ci
     env:
       DOCKER_BUILDKIT: "1"
       IMAGE_TAG: "rocm/vllm-ci:${BUILDKITE_COMMIT}-gfx942"
       VLLM_BAKE_FILE: "docker/docker-bake-rocm.hcl"
       CI_HCL_URL: "https://raw.githubusercontent.com/vllm-project/ci-infra/main/docker/ci-rocm.hcl"
+      CI_BASE_IMAGE: "rocm/vllm-dev:ci_base"
+      REMOTE_VLLM: "1"
+      VLLM_BRANCH: "${BUILDKITE_COMMIT}"
       PYTORCH_ROCM_ARCH: "gfx942"
     timeout_in_minutes: 600
     retry:
@@ -85,12 +97,16 @@ steps:
     device: amd_cpu
     no_plugin: true
     commands:
+      - docker pull rocm/vllm-dev:ci_base
       - bash .buildkite/scripts/ci-bake.sh test-rocm-gfx950-ci
     env:
       DOCKER_BUILDKIT: "1"
       IMAGE_TAG: "rocm/vllm-ci:${BUILDKITE_COMMIT}-gfx950"
       VLLM_BAKE_FILE: "docker/docker-bake-rocm.hcl"
       CI_HCL_URL: "https://raw.githubusercontent.com/vllm-project/ci-infra/main/docker/ci-rocm.hcl"
+      CI_BASE_IMAGE: "rocm/vllm-dev:ci_base"
+      REMOTE_VLLM: "1"
+      VLLM_BRANCH: "${BUILDKITE_COMMIT}"
       PYTORCH_ROCM_ARCH: "gfx950"
     timeout_in_minutes: 600
     retry:
