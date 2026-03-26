@@ -37,6 +37,13 @@ variable "VLLM_BRANCH" {
   default = "main"
 }
 
+# CI_BASE_IMAGE: pre-built ci_base image for per-PR test builds.
+# Defaults to the local "ci_base" stage for standalone/local builds.
+# CI overrides this to "rocm/vllm-dev:ci_base" via environment variable.
+variable "CI_BASE_IMAGE" {
+  default = "rocm/vllm-dev:ci_base"
+}
+
 group "default" {
   targets = ["test-rocm"]
 }
@@ -49,6 +56,7 @@ target "_common-rocm" {
     ARG_PYTORCH_ROCM_ARCH = PYTORCH_ROCM_ARCH
     REMOTE_VLLM           = REMOTE_VLLM
     VLLM_BRANCH           = VLLM_BRANCH
+    CI_BASE_IMAGE         = CI_BASE_IMAGE
   }
 }
 
@@ -117,6 +125,16 @@ target "test-rocm-gfx942-ci" {
 
 target "test-rocm-gfx950-ci" {
   inherits = ["test-rocm-gfx950"]
+}
+
+# CI base image target — builds only the ci_base stage (RIXL, DeepEP,
+# torchcodec, requirements, etc.). Used by the weekly scheduled build and
+# the auto-rebuild trigger when requirements change in a PR.
+target "ci-base-rocm" {
+  inherits = ["_common-rocm", "_labels"]
+  target   = "ci_base"
+  tags     = ["rocm/vllm-dev:ci_base"]
+  output   = ["type=docker"]
 }
 
 target "final-rocm" {

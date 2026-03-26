@@ -26,7 +26,6 @@ RUN apt-get update -q -y && apt-get install -q -y \
 # some packages (e.g. aiter) use JIT compilation at runtime with flags
 # that mold doesn't support (--cref). Build stages opt in via CMAKE_LINKER_TYPE
 # or LDFLAGS="-fuse-ld=mold".
-RUN python3 -m pip install --upgrade pip
 # Remove sccache only if not using sccache (it exists in base image from Dockerfile.rocm_base)
 ARG USE_SCCACHE
 RUN if [ "$USE_SCCACHE" != "1" ]; then \
@@ -392,6 +391,20 @@ RUN --mount=type=cache,target=/root/.cache/uv \
     uv pip install --system hf_transfer pytest-shard
 ENV HF_HUB_ENABLE_HF_TRANSFER=1
 
+# Pre-install vLLM runtime + test dependencies (stable between PRs).
+# The per-PR test stage re-runs the same install, but uv resolves in <100ms
+# because 99% of packages are already present from ci_base.
+COPY requirements/rocm.txt /tmp/rocm-reqs.txt
+COPY requirements/rocm-test.txt /tmp/rocm-test-reqs.txt
+RUN --mount=type=cache,target=/root/.cache/uv \
+    uv pip install --system -r /tmp/rocm-reqs.txt \
+    && if grep -q 'git+' /tmp/rocm-test-reqs.txt; then \
+           pip install -r /tmp/rocm-test-reqs.txt; \
+       else \
+           uv pip install --system -r /tmp/rocm-test-reqs.txt; \
+       fi \
+    && rm /tmp/rocm-reqs.txt /tmp/rocm-test-reqs.txt
+
 # Suppress MIOpen 3D convolution performance regressions
 # See: https://github.com/pytorch/pytorch/issues/169857
 ENV MIOPEN_DEBUG_CONV_DIRECT=0
@@ -401,8 +414,6 @@ ENV MIOPEN_DEBUG_CONV_GEMM=0
 # Test vLLM image (Tier 2) — thin per-PR layer on top of ci_base.
 # Only rebuilds vLLM wheel + workspace, which change every PR.
 FROM ${CI_BASE_IMAGE} AS test
-
-RUN python3 -m pip install --upgrade pip && rm -rf /var/lib/apt/lists/*
 
 # Install vLLM dependencies and test requirements
 RUN --mount=type=bind,from=export_vllm,src=/,target=/install \
