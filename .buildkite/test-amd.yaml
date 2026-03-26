@@ -193,9 +193,9 @@ steps:
   - bash standalone_tests/python_only_compile_rocm.sh
 
 
-- label: Basic Correctness Test # TBD
+- label: Basic Correctness # TBD
   timeout_in_minutes: 180
-  mirror_hardwares: [amdexperimental, amdproduction, amdgfx90anightly, amdgfx90a]
+  mirror_hardwares: [amdexperimental, amdproduction, amdgfx90anightly, amdmi250]
   agent_pool: mi250_1
   fast_check: true
   torch_nightly: true
