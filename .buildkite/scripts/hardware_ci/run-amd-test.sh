@@ -380,7 +380,13 @@ wait_for_clean_gpus
 
 # --- Pull test image ---
 echo "--- Pulling container"
-image_name="${DOCKER_IMAGE_NAME:-rocm/vllm-ci:${BUILDKITE_COMMIT}}"
+if [[ -z "${DOCKER_IMAGE_NAME:-}" ]]; then
+  echo "Error: DOCKER_IMAGE_NAME is not set. The pipeline must pass the per-arch" \
+       "image tag (e.g. rocm/vllm-ci:\$COMMIT-gfx90a). Check pool_to_arch mapping" \
+       "in test-template-amd.j2." >&2
+  exit 1
+fi
+image_name="${DOCKER_IMAGE_NAME}"
 container_name="rocm_${BUILDKITE_COMMIT}_$(tr -dc A-Za-z0-9 < /dev/urandom | head -c 10; echo)"
 docker pull "${image_name}"
 
