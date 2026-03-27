@@ -913,15 +913,6 @@ class ModelConfig:
         if self.quantization is not None:
             self.quantization = cast(me_quant.QuantizationMethods, self.quantization)
 
-        # Auto-convert deprecated gptq_marlin to gptq.
-        if self.quantization == "gptq_marlin":
-            raise ValueError(
-                "Explicitly specifying gptq_marlin is deprecated."
-                "--quantization gptq now automatically selects "
-                "the kernel method with the best performance for "
-                "the current device and model."
-            )
-
         # Parse quantization method from the HF model config, if available.
         quant_cfg = self.model_arch_config.quantization_config
 
