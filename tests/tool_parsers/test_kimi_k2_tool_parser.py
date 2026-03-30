@@ -484,3 +484,18 @@ class TestStreamingIntervals:
 
         assert rec.other_content == text
         assert rec.tool_calls == []
+
+    def test_content_and_tool_call_in_single_chunk(self, kimi_k2_tokenizer):
+        """Content + complete tool call in one chunk must both be emitted."""
+        text = "Hi! " + _wrap(_tool("functions.get_weather:0", '{"city": "Beijing"}'))
+        deltas = _chunk_tokenized_deltas(kimi_k2_tokenizer, text, stream_interval=9999)
+        parser = KimiK2ToolParser(kimi_k2_tokenizer)
+        rec = run_tool_extraction_streaming(
+            parser, deltas, assert_one_tool_per_delta=False
+        )
+
+        assert "Hi!" in rec.other_content
+        assert "get_weather" not in rec.other_content
+        assert len(rec.tool_calls) == 1
+        assert rec.tool_calls[0].function.name == "get_weather"
+        assert json.loads(rec.tool_calls[0].function.arguments) == {"city": "Beijing"}
