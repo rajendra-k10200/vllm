@@ -278,6 +278,17 @@ class FrontendArgs(BaseFrontendArgs):
     Enable offline FastAPI documentation for air-gapped environments.
     Uses vendored static assets bundled with vLLM.
     """
+    dns_aid_enabled: bool = False
+    """Enable DNS-AID SVCB service-discovery registration on startup.
+    Requires the 'dns-aid' optional dependency (pip install vllm[dns-aid])."""
+    dns_aid_name: str | None = None
+    """DNS-AID agent name for this endpoint. Defaults to a slugified version
+    of the model name (e.g. 'meta-llama-llama-3-70b-instruct').
+    Also settable via DNS_AID_NAME env var."""
+    dns_aid_zone: str | None = None
+    """DNS zone in which the SVCB record is published
+    (e.g. 'example.internal'). Required when --dns-aid-enabled is set.
+    Also settable via DNS_AID_ZONE env var."""
 
     @classmethod
     def _customize_cli_kwargs(
