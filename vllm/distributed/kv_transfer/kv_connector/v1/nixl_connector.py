@@ -2114,14 +2114,15 @@ class NixlConnectorWorker:
                 # divided by physical_fa_num_reads, Mamba by abs_tp.
                 for p_idx, p_rank in enumerate(transfer_cfg.transfer_targets):
                     handle_data: list[tuple[int, int, int]] = []
-                    _skip = transfer_cfg.should_skip_fa(p_rank)
-                    fa_slot = transfer_cfg.fa_head_slot(p_rank) if not _skip else 0
+                    skip_fa = transfer_cfg.should_skip_fa(p_rank)
+                    # When skip_fa, fa_slot=0 is a placeholder; read side
+                    # sends empty block IDs for this P rank's FA groups.
+                    fa_slot = transfer_cfg.fa_head_slot(p_rank) if not skip_fa else 0
 
                     for j, (addr, local_len, tp) in enumerate(self.src_blocks_data):
                         if j < self.num_descs:
-                            fa_chunk = local_len // max(
-                                1, transfer_cfg.physical_fa_num_reads
-                            )
+                            assert transfer_cfg.physical_fa_num_reads >= 1
+                            fa_chunk = local_len // transfer_cfg.physical_fa_num_reads
                             handle_data.append(
                                 (addr + fa_slot * fa_chunk, fa_chunk, tp)
                             )
