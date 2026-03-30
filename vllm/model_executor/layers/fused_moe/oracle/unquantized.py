@@ -33,6 +33,7 @@ logger = init_logger(__name__)
 class UnquantizedMoeBackend(Enum):
     FLASHINFER_TRTLLM = "FlashInfer TRTLLM"
     FLASHINFER_CUTLASS = "FlashInfer CUTLASS"
+    SONIC = "Sonic MoE"
     AITER = "ROCm AITER"
     TRITON = "TRITON"
     CPU = "CPU"
@@ -73,18 +74,32 @@ def select_unquantized_moe_backend(
     use_dp: bool,
 ) -> UnquantizedMoeBackend:
     """
-    Select the primary Unquantized MoE backend
+    Select the primary unquantized MoE backend
     Note: Shape-specific fallbacks may still occur at runtime.
     """
 
     def _make_log_backend(backend: UnquantizedMoeBackend):
         return f"Using {backend.value} backend for Unquantized MoE"
 
+    backend = UnquantizedMoeBackend.TRITON
     activation_format = (
         mk.FusedMoEActivationFormat.BatchedExperts
         if moe_config.moe_parallel_config.use_batched_activation_format
         else mk.FusedMoEActivationFormat.Standard
     )
+    sonic_enabled = False
+    if envs.VLLM_USE_SONIC_MOE:
+        from vllm.model_executor.layers.fused_moe.sonic_moe import SonicMoeExperts
+
+        sonic_enabled, reason = SonicMoeExperts.is_supported_config(
+            SonicMoeExperts,
+            moe_config,
+            None,
+            None,
+            activation_format,
+        )
+        if not sonic_enabled and reason is not None:
+            logger.debug_once("Sonic MoE disabled because %s.", reason)
 
     # Check if FlashInfer TRTLLM BF16 MoE is supported
     trtllm_supported, _ = is_supported_config_trtllm_bf16(
@@ -150,6 +165,8 @@ def select_unquantized_moe_backend(
                     "to enable it for better performance.",
                     scope="local",
                 )
+        elif sonic_enabled:
+            backend = UnquantizedMoeBackend.SONIC
         else:
             if not envs.VLLM_USE_FLASHINFER_MOE_FP16 and trtllm_supported:
                 logger.info_once(
@@ -172,6 +189,21 @@ def select_unquantized_moe_backend(
                     scope="local",
                 )
             backend = UnquantizedMoeBackend.TRITON
+        if (
+            envs.VLLM_USE_SONIC_MOE
+            and sonic_enabled
+            and backend
+            in (
+                UnquantizedMoeBackend.FLASHINFER_TRTLLM,
+                UnquantizedMoeBackend.FLASHINFER_CUTLASS,
+            )
+        ):
+            logger.info_once(
+                "VLLM_USE_SONIC_MOE=1 is set, but FlashInfer MoE is enabled and was "
+                "selected. To force Sonic for experiments, disable FlashInfer MoE "
+                "(e.g. VLLM_USE_FLASHINFER_MOE_FP16=0).",
+                scope="local",
+            )
     if current_platform.is_xpu():
         backend = UnquantizedMoeBackend.XPU
     if current_platform.is_cpu():
@@ -199,6 +231,15 @@ def convert_to_unquantized_kernel_format(
     elif unquantized_backend == UnquantizedMoeBackend.FLASHINFER_CUTLASS:
         # Swap halves to arrange as [w3; w1] (kernel expectation)
         w13_weight = swap_w13_to_w31(layer.w13_weight.data)
+    elif unquantized_backend == UnquantizedMoeBackend.SONIC:
+        from vllm.model_executor.layers.fused_moe.sonic_moe import (
+            prepare_weights_for_sonic,
+        )
+
+        w13_weight, w2_weight = prepare_weights_for_sonic(
+            layer.w13_weight.data,
+            layer.w2_weight.data,
+        )
 
     return w13_weight, w2_weight
 
@@ -248,6 +289,17 @@ def make_unquantized_moe_kernel(
                 quant_config=quant_config,
             ),
             inplace=not moe_config.disable_inplace,
+        )
+    elif backend == UnquantizedMoeBackend.SONIC:
+        from vllm.model_executor.layers.fused_moe.sonic_moe import SonicMoeExperts
+
+        kernel = mk.FusedMoEKernel(
+            MoEPrepareAndFinalizeNoDPEPModular(),
+            SonicMoeExperts(
+                moe_config=moe_config,
+                quant_config=quant_config,
+            ),
+            inplace=False,
         )
     elif backend == UnquantizedMoeBackend.XPU:
         from vllm.model_executor.layers.fused_moe import XPUExperts

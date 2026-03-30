@@ -30,6 +30,13 @@ from vllm.model_executor.layers.fused_moe.router.fused_moe_router import (
 )
 from vllm.model_executor.layers.fused_moe.router.gate_linear import GateLinear
 from vllm.model_executor.layers.fused_moe.shared_fused_moe import SharedFusedMoE
+from vllm.model_executor.layers.fused_moe.sonic_moe import (
+    SonicMoeExperts,
+    is_sonic_moe_supported,
+    is_valid_sonic_moe,
+    permute_weights_for_sonic,
+    prepare_weights_for_sonic,
+)
 from vllm.model_executor.layers.fused_moe.unquantized_fused_moe_method import (
     UnquantizedFusedMoEMethod,
 )
@@ -73,6 +80,11 @@ __all__ = [
     "apply_moe_activation",
     "override_config",
     "get_config",
+    "is_sonic_moe_supported",
+    "is_valid_sonic_moe",
+    "prepare_weights_for_sonic",
+    "permute_weights_for_sonic",
+    "SonicMoeExperts",
 ]
 
 if HAS_TRITON:
