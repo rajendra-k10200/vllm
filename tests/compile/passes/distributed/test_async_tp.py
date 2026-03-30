@@ -264,7 +264,6 @@ def test_async_tp_pass_replace(
             "Only bf16 high precision output types are supported for "
             "per-token (row-wise) scaling"
         )
-
     num_processes = 2
 
     def run_torch_spawn(fn, nprocs):

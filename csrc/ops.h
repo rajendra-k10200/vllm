@@ -8,7 +8,7 @@
 
 #include <vector>
 
-torch::Tensor weak_ref_tensor(torch::Tensor& tensor) {
+inline torch::Tensor weak_ref_tensor(torch::Tensor& tensor) {
   // Ensure tensor is on CUDA
   if (!tensor.is_cuda()) {
     throw std::runtime_error("Tensor must be on CUDA device");
@@ -362,6 +362,10 @@ fptr_t init_custom_ar(const std::vector<int64_t>& fake_ipc_ptrs,
                       bool fully_connected);
 void all_reduce(fptr_t _fa, torch::Tensor& inp, torch::Tensor& out,
                 fptr_t reg_buffer, int64_t reg_buffer_sz_bytes);
+void all_gather(fptr_t _fa, torch::Tensor& inp, torch::Tensor& out,
+                fptr_t reg_buffer, int64_t reg_buffer_sz_bytes);
+void reduce_scatter(fptr_t _fa, torch::Tensor& inp, torch::Tensor& out,
+                    fptr_t reg_buffer, int64_t reg_buffer_sz_bytes);
 void dispose(fptr_t _fa);
 int64_t meta_size();
 void register_buffer(fptr_t _fa, const std::vector<int64_t>& fake_ipc_ptrs);
@@ -391,4 +395,16 @@ int64_t qr_max_size();
 #ifndef USE_ROCM
 void dsv3_fused_a_gemm(torch::Tensor& output, torch::Tensor const& mat_a,
                        torch::Tensor const& mat_b);
+
+torch::Tensor fused_bmm_fp8_reduce_scatter(
+    const torch::Tensor& a, const torch::Tensor& b,
+    const torch::Tensor& a_scale, const torch::Tensor& b_scale,
+    at::ScalarType out_dtype, fptr_t custom_ar_ptr, fptr_t reg_buffer,
+    int64_t reg_buffer_sz_bytes, int64_t rank, int64_t world_size);
+
+torch::Tensor fused_all_gather_bmm_fp8(
+    const torch::Tensor& a, const torch::Tensor& b,
+    const torch::Tensor& a_scale, const torch::Tensor& b_scale,
+    at::ScalarType out_dtype, fptr_t custom_ar_ptr, fptr_t reg_buffer,
+    int64_t reg_buffer_sz_bytes, int64_t rank, int64_t world_size);
 #endif

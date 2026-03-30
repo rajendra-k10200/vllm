@@ -24,6 +24,48 @@ if TYPE_CHECKING:
 logger = init_logger(__name__)
 
 
+def _get_flashinfer_attention_warmup_sizes(worker: "Worker") -> tuple[int, int, int]:
+    max_num_tokens = worker.scheduler_config.max_num_batched_tokens
+    max_num_seqs = worker.scheduler_config.max_num_seqs
+    decode_query_len = getattr(worker.model_runner, "uniform_decode_query_len", 1)
+
+    # Warm the longest prefill shape the scheduler allows.
+    long_prefill_tokens = max_num_tokens
+    # Warm a representative full decode batch.
+    decode_tokens = min(max_num_tokens, max_num_seqs * decode_query_len)
+    # Warm a mixed batch with both many decode requests and one non-trivial prefill.
+    mixed_tokens = min(max_num_tokens, max(32, max_num_seqs * 2))
+
+    return long_prefill_tokens, decode_tokens, mixed_tokens
+
+
+def _warmup_flashinfer_attention(worker: "Worker") -> None:
+    long_prefill_tokens, decode_tokens, mixed_tokens = (
+        _get_flashinfer_attention_warmup_sizes(worker)
+    )
+    logger.info(
+        "Warming up FlashInfer attention with long prefill (%d tokens), "
+        "decode (%d tokens), and mixed batch (%d tokens).",
+        long_prefill_tokens,
+        decode_tokens,
+        mixed_tokens,
+    )
+
+    warmup_runs = (
+        {"num_tokens": long_prefill_tokens},
+        {"num_tokens": decode_tokens, "uniform_decode": True},
+        {"num_tokens": mixed_tokens, "create_mixed_batch": True},
+    )
+    for warmup_kwargs in warmup_runs:
+        worker.model_runner._dummy_run(
+            skip_eplb=True,
+            is_profile=True,
+            force_attention=True,
+            **warmup_kwargs,
+        )
+    torch.accelerator.synchronize()
+
+
 def kernel_warmup(worker: "Worker"):
     # Deep GEMM warmup
     do_deep_gemm_warmup = (
@@ -66,16 +108,7 @@ def kernel_warmup(worker: "Worker"):
             for group in groups
         )
     ):
-        logger.info("Warming up FlashInfer attention.")
-        # Warmup with mixed batch containing both prefill and decode tokens
-        # This is to warm up both prefill and decode attention kernels
-        worker.model_runner._dummy_run(
-            num_tokens=16,
-            skip_eplb=True,
-            is_profile=True,
-            force_attention=True,
-            create_mixed_batch=True,
-        )
+        _warmup_flashinfer_attention(worker)
 
 
 def flashinfer_autotune(runner: "GPUModelRunner") -> None:
