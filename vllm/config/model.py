@@ -935,8 +935,8 @@ class ModelConfig:
             # `override_quantization_method` method) must be checked in order
             # of preference (this is particularly important for GPTQ).
             overrides = [
-                "gptq_marlin",
                 "awq_marlin",
+                "auto_gptq",
                 "inc",
                 "moe_wna16",
                 "modelopt",
