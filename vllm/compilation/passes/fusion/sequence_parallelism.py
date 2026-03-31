@@ -418,12 +418,11 @@ class SequenceParallelismPass(VllmPatternMatcherPass):
         and gathering tensors across TP ranks outweighs the benefits.
 
         Returns False (SP disabled) when:
-        - Using piecewise compilation with non-concrete or TP-indivisible sizes
         - min_token_num is None (SP disabled for this device/config)
         - The compile range starts below the minimum token threshold
         """
-        # For piecewise compilation (not using inductor graph partition),
-        # we need concrete sizes that are divisible by TP for correct splitting
+        # For piecewise compilation setups, we need concrete sizes that are
+        # divisible by TP for correct splitting.
         if (
             not self.compilation_config.use_inductor_graph_partition
             and self.compilation_config.splitting_ops
