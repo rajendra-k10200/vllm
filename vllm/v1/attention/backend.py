@@ -740,6 +740,23 @@ class AttentionImplBase(ABC, Generic[T]):
 class AttentionImpl(AttentionImplBase[T], Generic[T]):
     """Standard attention implementation with forward method."""
 
+    kv_cache_dtype: str
+
+    @property
+    def kv_quant_mode(self) -> "KVQuantMode":
+        """Return the KV cache quantization mode for this layer."""
+        return get_kv_quant_mode(self.kv_cache_dtype)
+
+    def bind_auxiliary_buffers(self, buffers: dict[str, torch.Tensor]) -> None:
+        """Bind pre-allocated auxiliary buffers (e.g. scale caches).
+
+        Called by the model runner after KV cache allocation.  The
+        *buffers* dict maps ``AuxBufferSpec.name`` to a pre-allocated
+        tensor of shape ``(num_blocks, *spec.shape_per_block)``.
+
+        Override in subclasses that use auxiliary buffers.
+        """
+
     @abstractmethod
     def __init__(
         self,
@@ -954,8 +971,13 @@ class SparseMLAAttentionImpl(AttentionImplBase[T], Generic[T]):
         )
 
 
-def is_quantized_kv_cache(kv_cache_dtype: str) -> bool:
-    return kv_cache_dtype.startswith("fp8")
+# Re-exported from kv_cache_interface for backward compatibility.
+from vllm.v1.kv_cache_interface import (  # noqa: E402, F401, F811
+    KVQuantMode,
+    get_kv_quant_mode,
+    is_quantized_kv_cache,
+    kv_cache_uses_per_token_scales,
+)
 
 
 def subclass_attention_backend(

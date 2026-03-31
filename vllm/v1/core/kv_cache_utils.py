@@ -1110,11 +1110,12 @@ def get_kv_cache_config_from_groups(
         # Special case: all layers have the same type of KV cache but with
         # different hidden size. Allocate different amount of memory for each
         # layer based on its hidden size.
-        num_blocks = (
-            available_memory // kv_cache_groups[0].kv_cache_spec.page_size_bytes
-        )
+        spec = kv_cache_groups[0].kv_cache_spec
+        # total_memory_per_block accounts for both KV cache tensors
+        # and auxiliary buffers (e.g. per-token quantization scales).
+        num_blocks = available_memory // spec.total_memory_per_block
         num_blocks = may_override_num_blocks(vllm_config, num_blocks)
-        per_layer_specs = kv_cache_groups[0].kv_cache_spec.kv_cache_specs
+        per_layer_specs = spec.kv_cache_specs
         kv_cache_tensors = [
             KVCacheTensor(
                 size=per_layer_specs[layer_name].page_size_bytes * num_blocks,
@@ -1136,9 +1137,19 @@ def get_kv_cache_config_from_groups(
         page_size = get_uniform_page_size(
             [group.kv_cache_spec for group in kv_cache_groups]
         )
+        # total_memory_per_block accounts for both KV cache tensors
+        # and auxiliary buffers (e.g. per-token quantization scales).
+        # Use the max across groups so every group's auxiliary
+        # requirement is satisfied.
+        effective_page_size = max(
+            group.kv_cache_spec.total_memory_per_block for group in kv_cache_groups
+        )
         assert group_size > 0, "group_size must be greater than 0"
         num_blocks = get_num_blocks(
-            vllm_config, group_size, available_memory, page_size
+            vllm_config,
+            group_size,
+            available_memory,
+            effective_page_size,
         )
         kv_cache_tensors = []
         for i in range(group_size):

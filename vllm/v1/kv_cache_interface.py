@@ -1,19 +1,74 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 
+from __future__ import annotations
+
 import copy
 from dataclasses import dataclass, fields, replace
+from enum import IntEnum
 from math import prod
+from typing import TYPE_CHECKING
 
 import torch
 from typing_extensions import Self
 
-from vllm.config import VllmConfig
 from vllm.logger import init_logger
+
+if TYPE_CHECKING:
+    from vllm.config import VllmConfig
 from vllm.utils.math_utils import cdiv
 from vllm.utils.torch_utils import get_dtype_size
 
 logger = init_logger(__name__)
+
+
+# ---------------------------------------------------------------------------
+# KV cache quantization mode
+# ---------------------------------------------------------------------------
+
+
+class KVQuantMode(IntEnum):
+    """KV cache quantization mode.
+
+    Used by attention backends and kernels to dispatch quantization logic
+    without string matching on ``kv_cache_dtype``.
+    """
+
+    NONE = 0
+    FP8_PER_TENSOR = 1  # per-tensor scales (current fp8 path)
+    INT8_PER_TOKEN = 2  # per-token dynamic scales for int8
+
+
+def get_kv_quant_mode(kv_cache_dtype: str) -> KVQuantMode:
+    """Map a ``kv_cache_dtype`` string to a :class:`KVQuantMode`."""
+    if kv_cache_dtype == "int8_per_token":
+        return KVQuantMode.INT8_PER_TOKEN
+    if kv_cache_dtype.startswith("fp8"):
+        return KVQuantMode.FP8_PER_TENSOR
+    return KVQuantMode.NONE
+
+
+def is_quantized_kv_cache(kv_cache_dtype: str) -> bool:
+    return get_kv_quant_mode(kv_cache_dtype) != KVQuantMode.NONE
+
+
+def kv_cache_uses_per_token_scales(kv_cache_dtype: str) -> bool:
+    """Return True if *kv_cache_dtype* needs per-token scales."""
+    return get_kv_quant_mode(kv_cache_dtype) == KVQuantMode.INT8_PER_TOKEN
+
+
+@dataclass(frozen=True)
+class AuxBufferSpec:
+    """Describes one auxiliary buffer allocated alongside the KV cache.
+
+    The model runner uses these specs to pre-allocate tensors of shape
+    ``(num_blocks, *shape_per_block)`` and bind them to the attention
+    implementation via ``AttentionImpl.bind_auxiliary_buffers()``.
+    """
+
+    name: str  # e.g. "k_scale_cache"
+    dtype: torch.dtype  # e.g. torch.float32
+    shape_per_block: tuple[int, ...]  # e.g. (block_size,)
 
 
 @dataclass(frozen=True)
@@ -44,6 +99,39 @@ class KVCacheSpec:
         """
         raise NotImplementedError
 
+    @property
+    def auxiliary_buffer_specs(self) -> list[AuxBufferSpec]:
+        """Structured descriptions of auxiliary buffers for this cache format.
+
+        Override in subclasses that need auxiliary buffers (e.g.
+        per-token quantization scale caches).  The model runner
+        allocates tensors of shape ``(num_blocks, *spec.shape_per_block)``
+        for each entry and binds them to the attention implementation.
+        """
+        return []
+
+    @property
+    def auxiliary_memory_per_block(self) -> int:
+        """Extra per-block memory not stored in the KV cache tensor itself.
+
+        Derived from :attr:`auxiliary_buffer_specs`.  Factored into the
+        block count calculation but NOT into ``page_size_bytes``.
+        """
+        return sum(
+            prod(s.shape_per_block) * get_dtype_size(s.dtype)
+            for s in self.auxiliary_buffer_specs
+        )
+
+    @property
+    def total_memory_per_block(self) -> int:
+        """Total per-block memory: KV cache tensor + auxiliary buffers.
+
+        Use this instead of ``page_size_bytes`` when computing
+        how many blocks fit in a given memory budget, so that
+        auxiliary buffers are never accidentally omitted.
+        """
+        return self.page_size_bytes + self.auxiliary_memory_per_block
+
     def copy_with_new_block_size(self, block_size: int) -> Self:
         """
         Create a new KVCacheSpec from self but replacing the block size.
@@ -66,6 +154,7 @@ class AttentionSpec(KVCacheSpec):
     num_kv_heads: int
     head_size: int
     dtype: torch.dtype
+    kv_quant_mode: KVQuantMode = KVQuantMode.NONE
     page_size_padded: int | None = None
 
     @property
@@ -75,6 +164,24 @@ class AttentionSpec(KVCacheSpec):
             assert self.page_size_padded >= real_page_size
             return self.page_size_padded
         return real_page_size
+
+    @property
+    def auxiliary_buffer_specs(self) -> list[AuxBufferSpec]:
+        """Auxiliary buffers for quantized KV cache formats.
+
+        Each quantization mode defines its own set of auxiliary buffers.
+        The model runner allocates these and binds them to the attention
+        implementation via ``bind_auxiliary_buffers()``.
+        """
+        if self.kv_quant_mode == KVQuantMode.INT8_PER_TOKEN:
+            # One float32 scale per token (shared across all KV heads).
+            shape = (self.block_size,)
+            return [
+                AuxBufferSpec("k_scale_cache", torch.float32, shape),
+                AuxBufferSpec("v_scale_cache", torch.float32, shape),
+            ]
+
+        return []
 
     @property
     def real_page_size_bytes(self) -> int:
@@ -159,6 +266,7 @@ class FullAttentionSpec(AttentionSpec):
             head_size=specs[0].head_size,
             head_size_v=specs[0].head_size_v,
             dtype=specs[0].dtype,
+            kv_quant_mode=specs[0].kv_quant_mode,
             page_size_padded=specs[0].page_size_padded,
             sliding_window=cls.merge_window_sizes(sliding_window),
             attention_chunk_size=cls.merge_window_sizes(attention_chunk_size),
@@ -220,6 +328,7 @@ class MLAAttentionSpec(FullAttentionSpec):
             num_kv_heads=specs[0].num_kv_heads,
             head_size=specs[0].head_size,
             dtype=specs[0].dtype,
+            kv_quant_mode=specs[0].kv_quant_mode,
             page_size_padded=specs[0].page_size_padded,
             cache_dtype_str=cache_dtype_str_set.pop(),
         )
@@ -352,6 +461,7 @@ class SinkFullAttentionSpec(FullAttentionSpec):
             head_size_v=specs[0].head_size_v,
             sink_len=specs[0].sink_len,
             dtype=specs[0].dtype,
+            kv_quant_mode=specs[0].kv_quant_mode,
             page_size_padded=specs[0].page_size_padded,
             sliding_window=cls.merge_window_sizes(sliding_window),
             attention_chunk_size=cls.merge_window_sizes(attention_chunk_size),
@@ -385,6 +495,12 @@ class UniformTypeKVCacheSpecs(KVCacheSpec):
     @property
     def page_size_bytes(self) -> int:
         return sum(spec.page_size_bytes for spec in self.kv_cache_specs.values())
+
+    @property
+    def auxiliary_memory_per_block(self) -> int:
+        return sum(
+            spec.auxiliary_memory_per_block for spec in self.kv_cache_specs.values()
+        )
 
     def max_memory_usage_bytes(self, vllm_config: VllmConfig) -> int:
         max_num_pages = max(
