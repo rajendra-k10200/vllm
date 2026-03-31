@@ -1,16 +1,20 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
+import ctypes
 from collections import deque
+from ctypes.util import find_library
 from dataclasses import dataclass
 
 import numpy as np
 import torch
 
 from vllm import _custom_ops as ops
+from vllm.distributed import get_tensor_model_parallel_rank
 from vllm.logger import init_logger
 from vllm.utils.platform_utils import is_pin_memory_available
 from vllm.v1.kv_offload.mediums import BlockIDsLoadStoreSpec
 from vllm.v1.kv_offload.spec import CanonicalKVCacheRef, CanonicalKVCaches
+from vllm.v1.kv_offload.worker.shared_mmap_region import SharedMmapRegion
 from vllm.v1.kv_offload.worker.worker import (
     OffloadingHandler,
     TransferResult,
@@ -60,6 +64,41 @@ def expand_block_ids(
         output_end_idx = output_idx + len(indices)
         output[output_idx:output_end_idx] = base_block_id + indices
         output_idx = output_end_idx
+
+
+def pin_mmap_region(region: SharedMmapRegion) -> None:
+    """Register the entire mmap as CUDA pinned memory via cudaHostRegister."""
+    tp_rank = get_tensor_model_parallel_rank()
+    libcudart = find_library("cudart") or "libcudart.so"
+    cuda = ctypes.CDLL(libcudart)
+    cuda.cudaHostRegister.argtypes = [
+        ctypes.c_void_p,
+        ctypes.c_size_t,
+        ctypes.c_uint,
+    ]
+    cuda.cudaHostRegister.restype = ctypes.c_int
+
+    mv = memoryview(region.mmap_obj)
+    base_ptr = ctypes.addressof(ctypes.c_char.from_buffer(mv))
+
+    result = cuda.cudaHostRegister(
+        ctypes.c_void_p(base_ptr),
+        ctypes.c_size_t(region.total_size_bytes),
+        ctypes.c_uint(0),
+    )
+    if result != 0:
+        logger.warning(
+            "cudaHostRegister failed for tp_rank=%d (code=%d) — "
+            "falling back to standard pin_memory allocation",
+            tp_rank,
+            result,
+        )
+    else:
+        logger.info(
+            "Pinned mmap region for tp_rank=%d: %.2f GB",
+            tp_rank,
+            region.total_size_bytes / 1e9,
+        )
 
 
 class SingleDirectionOffloadingHandler(OffloadingHandler):
@@ -259,9 +298,15 @@ class CpuGpuOffloadingHandlers:
         kv_caches: CanonicalKVCaches,
         block_size_factor: int,
         num_cpu_blocks: int,
+        mmap_region: SharedMmapRegion | None = None,
+        num_workers: int = 1,
     ):
         pin_memory = is_pin_memory_available()
         logger.info("Allocating %d CPU tensors...", len(kv_caches.tensors))
+        self._mmap_region = mmap_region
+        if mmap_region is not None and pin_memory:
+            pin_mmap_region(mmap_region)
+
         gpu_tensors: list[torch.Tensor] = []
         cpu_tensors: list[torch.Tensor] = []
         for kv_cache_tensor in kv_caches.tensors:
@@ -270,12 +315,16 @@ class CpuGpuOffloadingHandlers:
                 (-1, gpu_page_size_bytes)
             )
             cpu_page_size_bytes = gpu_page_size_bytes * block_size_factor
-            cpu_tensor = torch.zeros(
-                (num_cpu_blocks, cpu_page_size_bytes),
-                dtype=torch.int8,
-                device="cpu",
-                pin_memory=pin_memory,
-            )
+
+            if mmap_region is not None:
+                cpu_tensor = mmap_region.alloc_tensor(cpu_page_size_bytes)
+            else:
+                cpu_tensor = torch.zeros(
+                    (num_cpu_blocks, cpu_page_size_bytes),
+                    dtype=torch.int8,
+                    device="cpu",
+                    pin_memory=pin_memory,
+                )
 
             gpu_tensors.append(gpu_tensor)
             cpu_tensors.append(cpu_tensor)
@@ -287,7 +336,6 @@ class CpuGpuOffloadingHandlers:
             kv_cache_groups_data_refs=kv_caches.group_data_refs,
             gpu_to_cpu=True,
         )
-
         self.cpu_to_gpu_handler = SingleDirectionOffloadingHandler(
             gpu_tensors=gpu_tensors,
             cpu_tensors=cpu_tensors,
