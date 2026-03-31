@@ -5,16 +5,20 @@ import shutil
 import tempfile
 from pathlib import Path
 from typing import Any
-from unittest.mock import MagicMock
+from unittest.mock import MagicMock, patch
 
 import pytest
+import torch
 
 from tests.v1.kv_connector.unit.utils import create_vllm_config
 from vllm import LLM, SamplingParams
 from vllm.config import KVTransferConfig
 from vllm.distributed.kv_transfer.kv_connector.factory import KVConnectorFactory
 from vllm.distributed.kv_transfer.kv_connector.v1 import KVConnectorRole
-from vllm.distributed.kv_transfer.kv_connector.v1.base import KVConnectorBase_V1
+from vllm.distributed.kv_transfer.kv_connector.v1.base import (
+    KVConnectorBase_V1,
+    WorkerConnectorInitializationData,
+)
 from vllm.distributed.kv_transfer.kv_connector.v1.metrics import KVConnectorStats
 from vllm.distributed.kv_transfer.kv_connector.v1.multi_connector import (
     MultiConnector,
@@ -920,3 +924,145 @@ def test_multi_connector_worker_metadata(mc):
     mc.update_connector_output(kv_connector_output)
     assert_update_connector_output_called(mc)
     assert kv_connector_output.kv_connector_worker_meta == mc_worker_meta_01a_01b
+
+
+def test_initialize_worker_connector_delegates_to_sub_connectors():
+    """MultiConnector.initialize_worker_connector fans out to all
+    sub-connectors and the base class default is a no-op."""
+    # Verify base class no-op
+    base = KVConnectorBase_V1.__new__(KVConnectorBase_V1)
+    data = WorkerConnectorInitializationData(
+        model=MagicMock(spec=torch.nn.Module),
+    )
+    assert base.initialize_worker_connector(data) is None
+
+    # Verify dataclass defaults
+    empty_data = WorkerConnectorInitializationData()
+    assert empty_data.model is None
+
+    # Verify MultiConnector delegates to each sub-connector
+    sub1 = MagicMock()
+    sub2 = MagicMock()
+    mc = MultiConnector.__new__(MultiConnector)
+    mc._connectors = [sub1, sub2]
+    mc.initialize_worker_connector(data)
+    sub1.initialize_worker_connector.assert_called_once_with(data)
+    sub2.initialize_worker_connector.assert_called_once_with(data)
+
+
+class TestLMCacheInitializeWorkerConnector:
+    """Test LMCache connector initialize_worker_connector delegation."""
+
+    def test_delegates_model_to_engine(self):
+        """LMCacheConnectorV1 forwards model to engine.register_model."""
+        from vllm.distributed.kv_transfer.kv_connector.v1.lmcache_connector import (
+            LMCacheConnectorV1,
+        )
+
+        mock_engine = MagicMock()
+        mock_model = MagicMock(spec=torch.nn.Module)
+
+        connector = LMCacheConnectorV1.__new__(LMCacheConnectorV1)
+        connector._lmcache_engine = mock_engine
+        connector.initialize_worker_connector(
+            WorkerConnectorInitializationData(model=mock_model)
+        )
+        mock_engine.register_model.assert_called_once_with(mock_model)
+
+    def test_skips_engine_without_register_model(self):
+        """No-op when engine lacks register_model."""
+        from vllm.distributed.kv_transfer.kv_connector.v1.lmcache_connector import (
+            LMCacheConnectorV1,
+        )
+
+        mock_engine = MagicMock(spec=[])
+        connector = LMCacheConnectorV1.__new__(LMCacheConnectorV1)
+        connector._lmcache_engine = mock_engine
+        connector.initialize_worker_connector(
+            WorkerConnectorInitializationData(
+                model=MagicMock(spec=torch.nn.Module),
+            )
+        )
+
+    def test_skips_when_model_none(self):
+        """Does not call register_model when model is None."""
+        from vllm.distributed.kv_transfer.kv_connector.v1.lmcache_connector import (
+            LMCacheConnectorV1,
+        )
+
+        mock_engine = MagicMock()
+        connector = LMCacheConnectorV1.__new__(LMCacheConnectorV1)
+        connector._lmcache_engine = mock_engine
+        connector.initialize_worker_connector(WorkerConnectorInitializationData())
+        mock_engine.register_model.assert_not_called()
+
+    def test_impl_registers_with_vllm_model_tracker(self):
+        """Impl registers model with VLLMModelTracker when available."""
+        mock_tracker = MagicMock()
+        mock_model = MagicMock(spec=torch.nn.Module)
+
+        with patch.dict(
+            "sys.modules",
+            {
+                "lmcache": MagicMock(),
+                "lmcache.v1": MagicMock(),
+                "lmcache.v1.compute": MagicMock(),
+                "lmcache.v1.compute.models": MagicMock(),
+                "lmcache.v1.compute.models.utils": MagicMock(
+                    VLLMModelTracker=mock_tracker
+                ),
+            },
+        ):
+            from vllm.distributed.kv_transfer.kv_connector.v1.lmcache_integration.vllm_v1_adapter import (  # noqa: E501
+                LMCacheConnectorV1Impl,
+            )
+
+            impl = LMCacheConnectorV1Impl.__new__(LMCacheConnectorV1Impl)
+            impl.initialize_worker_connector(
+                WorkerConnectorInitializationData(model=mock_model)
+            )
+
+        mock_tracker.register_model.assert_called_once()
+        assert mock_tracker.register_model.call_args[0][1] is mock_model
+
+    def test_impl_graceful_on_import_error(self):
+        """Doesn't crash if LMCache CacheBlend not installed."""
+        from vllm.distributed.kv_transfer.kv_connector.v1.lmcache_integration.vllm_v1_adapter import (  # noqa: E501
+            LMCacheConnectorV1Impl,
+        )
+
+        impl = LMCacheConnectorV1Impl.__new__(LMCacheConnectorV1Impl)
+        with patch.dict(
+            "sys.modules",
+            {"lmcache.v1.compute.models.utils": None},
+        ):
+            impl.initialize_worker_connector(
+                WorkerConnectorInitializationData(
+                    model=MagicMock(spec=torch.nn.Module),
+                )
+            )
+
+    def test_impl_skips_when_model_none(self):
+        """Does not call VLLMModelTracker when model is None."""
+        mock_tracker = MagicMock()
+
+        with patch.dict(
+            "sys.modules",
+            {
+                "lmcache": MagicMock(),
+                "lmcache.v1": MagicMock(),
+                "lmcache.v1.compute": MagicMock(),
+                "lmcache.v1.compute.models": MagicMock(),
+                "lmcache.v1.compute.models.utils": MagicMock(
+                    VLLMModelTracker=mock_tracker
+                ),
+            },
+        ):
+            from vllm.distributed.kv_transfer.kv_connector.v1.lmcache_integration.vllm_v1_adapter import (  # noqa: E501
+                LMCacheConnectorV1Impl,
+            )
+
+            impl = LMCacheConnectorV1Impl.__new__(LMCacheConnectorV1Impl)
+            impl.initialize_worker_connector(WorkerConnectorInitializationData())
+
+        mock_tracker.register_model.assert_not_called()
