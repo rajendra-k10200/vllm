@@ -10,6 +10,7 @@ from torch.distributed._symmetric_memory import enable_symm_mem_for_group
 from vllm.config import VllmConfig
 from vllm.config.utils import Range
 from vllm.distributed import get_tp_group
+from vllm.distributed.flashinfer_async_tp_ops import register_flashinfer_async_tp_ops
 from vllm.distributed.parallel_state import (
     get_tensor_model_parallel_world_size,
 )
@@ -18,6 +19,10 @@ from vllm.platforms import current_platform
 
 from ..inductor_pass import enable_fake_mode
 from ..vllm_inductor_pass import VllmInductorPass, VllmPatternMatcherPass
+from .flashinfer_collective_fusion import (
+    AllGatherFlashInferBMMFP8QKVPattern,
+    FlashInferBMMFP8ReduceScatterPattern,
+)
 
 FP8_DTYPE = current_platform.fp8_dtype()
 
@@ -377,7 +382,8 @@ class AsyncTPPass(VllmPatternMatcherPass):
         super().__init__(config)
 
         # Enable symmetric memory for the TP process group
-        enable_symm_mem_for_group(get_tp_group().device_group.group_name)
+        tp_device_group_name = get_tp_group().device_group.group_name
+        enable_symm_mem_for_group(tp_device_group_name)
         self.patterns: PatternMatcherPass = PatternMatcherPass(
             pass_name="async_tp_pass"
         )
@@ -402,6 +408,14 @@ class AsyncTPPass(VllmPatternMatcherPass):
             AllGatherCutlassScaledMMPattern(self.model_dtype, self.device).register(
                 self.patterns
             )
+            if hasattr(torch.ops.vllm, "bmm_fp8"):
+                register_flashinfer_async_tp_ops()
+                FlashInferBMMFP8ReduceScatterPattern(
+                    self.model_dtype, self.device
+                ).register(self.patterns)
+                AllGatherFlashInferBMMFP8QKVPattern(
+                    self.model_dtype, self.device
+                ).register(self.patterns)
 
         self.dump_patterns(config, self.patterns)
 
