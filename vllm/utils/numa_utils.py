@@ -13,6 +13,7 @@ import os
 import subprocess
 from contextlib import contextmanager
 from functools import cache
+from pathlib import Path
 from typing import TYPE_CHECKING
 
 import psutil
@@ -116,8 +117,7 @@ def _get_gpu_index(
 ) -> int:
     """Compute the physical GPU index used for NUMA lookup."""
     if (
-        parallel_config.distributed_executor_backend
-        not in ("ray", "external_launcher")
+        parallel_config.distributed_executor_backend not in ("ray", "external_launcher")
         and parallel_config.data_parallel_backend != "ray"
         and parallel_config.nnodes_within_dp == 1
     ):
@@ -145,6 +145,9 @@ def _get_numa_node(parallel_config, gpu_index: int) -> int:
                 "GPU-to-NUMA topology automatically. Pass --numa-bind-nodes "
                 "explicitly or disable --numa-bind."
             )
+        # Persist the detected mapping so nested subprocess launches do not
+        # re-run auto detection from an already bound process.
+        parallel_config.numa_bind_nodes = numa_nodes
 
     if gpu_index >= len(numa_nodes):
         raise ValueError(
@@ -173,6 +176,7 @@ def _get_numactl_args(
     vllm_config: "VllmConfig",
     local_rank: int,
     dp_local_rank: int | None = None,
+    process_kind: str = "worker",
 ) -> str | None:
     parallel_config = vllm_config.parallel_config
     if not parallel_config.numa_bind:
@@ -185,7 +189,9 @@ def _get_numactl_args(
     if cpu_binding is not None:
         bind_arg = f"--physcpubind={cpu_binding}"
         logger.info(
-            "Binding worker (local_rank=%s, gpu_index=%s) to CPUs %s and NUMA node %s",
+            "Binding %s subprocess (local_rank=%s, gpu_index=%s) to CPUs %s "
+            "and NUMA node %s",
+            process_kind,
             local_rank,
             gpu_index,
             cpu_binding,
@@ -194,7 +200,8 @@ def _get_numactl_args(
     else:
         bind_arg = f"--cpunodebind={numa_node}"
         logger.info(
-            "Binding worker (local_rank=%s, gpu_index=%s) to NUMA node %s",
+            "Binding %s subprocess (local_rank=%s, gpu_index=%s) to NUMA node %s",
+            process_kind,
             local_rank,
             gpu_index,
             numa_node,
@@ -221,7 +228,7 @@ def _log_numactl_show(label: str) -> bool:
         return False
 
     summary = ", ".join(line.strip() for line in output.splitlines() if line.strip())
-    logger.info("%s affinity: %s", label, summary)
+    logger.debug("%s affinity: %s", label, summary)
     return True
 
 
@@ -235,9 +242,15 @@ def configure_subprocess(
     vllm_config: "VllmConfig",
     local_rank: int,
     dp_local_rank: int | None = None,
+    process_kind: str = "worker",
 ):
     """Temporarily replace the multiprocessing executable with a numactl wrapper."""
-    numactl_args = _get_numactl_args(vllm_config, local_rank, dp_local_rank)
+    numactl_args = _get_numactl_args(
+        vllm_config,
+        local_rank,
+        dp_local_rank,
+        process_kind,
+    )
     if numactl_args is None:
         yield
         return
@@ -258,8 +271,8 @@ def _get_numactl_executable() -> tuple[str, str]:
     if which("numactl") is None:
         raise RuntimeError(
             "numactl is required for NUMA binding but is not installed. "
-            "Install it with apt-get install numactl (Debian/Ubuntu) or "
-            "yum install numactl (RHEL/CentOS)."
+            "Install the numactl package for your system and ensure it is "
+            "available on PATH."
         )
 
     script_path = Path(__file__).with_name("numa_wrapper.sh")
@@ -301,7 +314,6 @@ def _mp_set_executable(executable: str, debug_str: str):
 
     old_executable = os.fsdecode(multiprocessing.spawn.get_executable())
     multiprocessing.spawn.set_executable(executable)
-    logger.info("NUMA binding: %s -> %s (%s)", old_executable, executable, debug_str)
     try:
         yield
     finally:
@@ -310,4 +322,3 @@ def _mp_set_executable(executable: str, debug_str: str):
             f"expected {executable}, got {multiprocessing.spawn.get_executable()}"
         )
         multiprocessing.spawn.set_executable(old_executable)
-        logger.info("NUMA binding restored: %s", old_executable)

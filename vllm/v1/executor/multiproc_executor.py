@@ -676,7 +676,9 @@ class WorkerProc:
         )
 
         # Apply NUMA binding if configured
-        with numa_utils.configure_subprocess(vllm_config, local_rank):
+        with numa_utils.configure_subprocess(
+            vllm_config, local_rank, process_kind="worker"
+        ):
             proc.start()
 
         # Close child ends of pipes here in the parent
@@ -829,7 +831,8 @@ class WorkerProc:
 
             worker = WorkerProc(*args, **kwargs)
             assert worker.worker_response_mq is not None
-            if worker.vllm_config.parallel_config.numa_bind:
+            if kwargs["vllm_config"].parallel_config.numa_bind:
+                logger.debug("Collecting NUMA affinity state for Worker_%s", worker.ran)
                 numa_utils.log_current_affinity_state(f"Worker_{worker.rank}")
 
             worker.monitor_death_pipe(death_pipe, shutdown_requested)

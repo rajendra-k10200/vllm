@@ -77,7 +77,7 @@ class EngineHandshakeMetadata:
     """
 
     addresses: EngineZmqAddresses
-    parallel_config: dict[str, bool | int | str | list[int] | list[str] | None]
+    parallel_config: dict[str, int | str | list[int] | None]
 
 
 class CoreEngineProcManager:
@@ -142,7 +142,9 @@ class CoreEngineProcManager:
                 # Adjust device control in DP for non-CUDA platforms
                 # as well as external and ray launchers
                 # For CUDA platforms, we use torch.accelerator.set_device_index()()
-                device_control_context = contextlib.nullcontext()
+                device_control_context: contextlib.AbstractContextManager[None] = (
+                    contextlib.nullcontext()
+                )
                 if is_dp and (
                     not current_platform.is_cuda_alike()
                     or vllm_config.parallel_config.use_ray
@@ -161,7 +163,10 @@ class CoreEngineProcManager:
                         # shard". The actual TP/PP worker processes spawned by
                         # the executor are bound separately with their own
                         # local_rank values.
-                        vllm_config, local_rank=0, dp_local_rank=local_dp_rank
+                        vllm_config,
+                        local_rank=0,
+                        dp_local_rank=local_dp_rank,
+                        process_kind="EngineCore",
                     ),
                 ):
                     proc.start()

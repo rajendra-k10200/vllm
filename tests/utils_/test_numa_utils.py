@@ -2,6 +2,7 @@
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 
 import os
+import shutil
 from types import SimpleNamespace
 
 import pytest
@@ -68,6 +69,17 @@ def test_get_numactl_args_requires_detectable_nodes(monkeypatch):
         numa_utils._get_numactl_args(vllm_config, local_rank=0)
 
 
+def test_get_numactl_args_persists_auto_detected_nodes(monkeypatch):
+    vllm_config = _make_config(numa_bind=True)
+    monkeypatch.setattr(numa_utils, "get_auto_numa_nodes", lambda: [0, 1])
+
+    assert (
+        numa_utils._get_numactl_args(vllm_config, local_rank=1)
+        == "--cpunodebind=1 --membind=1"
+    )
+    assert vllm_config.parallel_config.numa_bind_nodes == [0, 1]
+
+
 def test_log_numactl_show(monkeypatch):
     log_lines = []
 
@@ -89,7 +101,12 @@ def test_log_numactl_show(monkeypatch):
     ]
 
 
-def test_get_numactl_executable_points_to_fixed_wrapper():
+def test_get_numactl_executable_points_to_fixed_wrapper(monkeypatch):
+    monkeypatch.setattr(
+        shutil,
+        "which",
+        lambda cmd: "/usr/bin/numactl" if cmd == "numactl" else None,
+    )
     executable, debug_str = numa_utils._get_numactl_executable()
     assert executable.endswith("/vllm/utils/numa_wrapper.sh")
     assert "_VLLM_INTERNAL_NUMACTL_ARGS" in debug_str
@@ -101,9 +118,7 @@ def test_set_numa_wrapper_env_restores_previous_values():
 
     with numa_utils._set_numa_wrapper_env("new-args", "new-python"):
         assert os.environ[numa_utils._NUMACTL_ARGS_ENV] == "new-args"
-        assert (
-            os.environ[numa_utils._NUMACTL_PYTHON_EXECUTABLE_ENV] == "new-python"
-        )
+        assert os.environ[numa_utils._NUMACTL_PYTHON_EXECUTABLE_ENV] == "new-python"
 
     assert os.environ[numa_utils._NUMACTL_ARGS_ENV] == "old-args"
     assert os.environ[numa_utils._NUMACTL_PYTHON_EXECUTABLE_ENV] == "old-python"
@@ -115,9 +130,7 @@ def test_set_numa_wrapper_env_clears_values_when_unset():
 
     with numa_utils._set_numa_wrapper_env("new-args", "new-python"):
         assert os.environ[numa_utils._NUMACTL_ARGS_ENV] == "new-args"
-        assert (
-            os.environ[numa_utils._NUMACTL_PYTHON_EXECUTABLE_ENV] == "new-python"
-        )
+        assert os.environ[numa_utils._NUMACTL_PYTHON_EXECUTABLE_ENV] == "new-python"
 
     assert numa_utils._NUMACTL_ARGS_ENV not in os.environ
     assert numa_utils._NUMACTL_PYTHON_EXECUTABLE_ENV not in os.environ
