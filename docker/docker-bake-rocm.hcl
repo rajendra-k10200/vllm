@@ -115,16 +115,30 @@ group "test-rocm-all" {
 
 # Per-architecture CI targets — the ci-rocm.hcl overlay in ci-infra extends
 # these with cache-from/cache-to and registry push configuration.
+# Each CI target group includes export-wheel-rocm so the wheel is always
+# extracted alongside the image build (BuildKit cache makes it instant).
 target "test-rocm-gfx90a-ci" {
   inherits = ["test-rocm-gfx90a"]
+}
+
+group "test-rocm-gfx90a-ci-with-wheel" {
+  targets = ["test-rocm-gfx90a-ci", "export-wheel-rocm"]
 }
 
 target "test-rocm-gfx942-ci" {
   inherits = ["test-rocm-gfx942"]
 }
 
+group "test-rocm-gfx942-ci-with-wheel" {
+  targets = ["test-rocm-gfx942-ci", "export-wheel-rocm"]
+}
+
 target "test-rocm-gfx950-ci" {
   inherits = ["test-rocm-gfx950"]
+}
+
+group "test-rocm-gfx950-ci-with-wheel" {
+  targets = ["test-rocm-gfx950-ci", "export-wheel-rocm"]
 }
 
 # CI base image target — builds only the ci_base stage (RIXL, DeepEP,
@@ -135,6 +149,22 @@ target "ci-base-rocm" {
   target   = "ci_base"
   tags     = ["rocm/vllm-dev:ci_base"]
   output   = ["type=docker"]
+}
+
+# Wheel export target - extracts the built vLLM wheel + test workspace
+# to local disk. Used by CI to upload the wheel as a Buildkite artifact
+# so test jobs can assemble images locally from ci_base + wheel instead
+# of pulling the full large image from Docker Hub.
+#
+# Usage:
+#   docker buildx bake -f docker/docker-bake-rocm.hcl export-wheel-rocm
+#   # Creates ./wheel-export/*.whl, ./wheel-export/requirements/, etc.
+#
+# After a full bake build, BuildKit cache makes this nearly instant.
+target "export-wheel-rocm" {
+  inherits = ["_common-rocm"]
+  target   = "export_vllm"
+  output   = ["type=local,dest=./wheel-export"]
 }
 
 target "final-rocm" {
