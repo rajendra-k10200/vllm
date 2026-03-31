@@ -47,12 +47,22 @@ from vllm.distributed.kv_transfer.kv_connector.v1.metrics import (
     PromMetric,
     PromMetricT,
 )
+from vllm.distributed.kv_transfer.kv_connector.v1.ssm_conv_transfer_utils import (
+    MambaConvSplitInfo,
+    compute_mamba_phys_ratio,
+    derive_mamba_conv_split,
+)
+from vllm.distributed.kv_transfer.kv_connector.v1.ssm_fa_transfer_config import (
+    HeteroTPTransferConfig,
+    create_transfer_config,
+)
 from vllm.distributed.parallel_state import (
     get_tensor_model_parallel_rank,
     get_tensor_model_parallel_world_size,
 )
 from vllm.forward_context import ForwardContext
 from vllm.logger import init_logger
+from vllm.model_executor.layers.mamba.mamba_utils import is_conv_state_dim_first
 from vllm.platforms import current_platform
 from vllm.utils.math_utils import cdiv
 from vllm.utils.network_utils import make_zmq_path, make_zmq_socket
@@ -1064,6 +1074,17 @@ class NixlConnectorWorker:
                 ssm_shape.numel() * ssm_nbytes,
             )
         self._mamba_ssm_size = mamba_ssm_size
+        # Conv state sub-projection decomposition (None when no Mamba).
+        # The 3-read transfer requires DS (dim, state_len) conv layout so
+        # that x/B/C sub-projections are contiguous in memory.
+        self._conv_decomp: MambaConvSplitInfo | None = None
+        if self._has_mamba:
+            assert is_conv_state_dim_first(), (
+                "3-read Mamba conv transfer requires DS conv state layout. "
+                "Set VLLM_SSM_CONV_STATE_LAYOUT=DS"
+            )
+            local_tp = vllm_config.parallel_config.tensor_parallel_size
+            self._conv_decomp = derive_mamba_conv_split(mamba_spec, local_tp)
 
         # Agent.
         non_ucx_backends = [b for b in self.nixl_backends if b != "UCX"]
@@ -1166,12 +1187,23 @@ class NixlConnectorWorker:
         # Populated dynamically during handshake based on remote configuration.
         # Keep track of regions at different tp_ratio values. tp_ratio->handles
         self.src_xfer_handles_by_tp_ratio: dict[int, list[int]] = {}
+        # Per-engine transfer config (single source of truth for FA/mamba sizing).
+        self._transfer_configs: dict[str, HeteroTPTransferConfig] = {}
         # Map of engine_id -> {tp_rank: nixl_prepped_dlist_handle (int)}.
         self.dst_xfer_side_handles = defaultdict[EngineId, dict[int, int]](dict)
 
         # Map of engine_id -> num_blocks. All ranks in the same deployment will
         # have the same number of blocks.
         self.dst_num_blocks: dict[EngineId, int] = {}
+        # When the user-configured block_size differs from the attention
+        # kernel's required block size (e.g. 128 vs 16), each logical block
+        # is split into multiple physical blocks.  Different TP sizes can
+        # lead to different block_size choices, so the split ratio can vary
+        # across engines.  We store each engine's ratio to convert between
+        # logical block IDs and physical descriptor offsets during transfer.
+        self._mamba_phys_ratio: dict[EngineId, int] = {}
+        # 4 regions per mamba layer: x, B, C (conv sub-projections) + ssm.
+        self._mamba_num_regions: int = 0
         self._registered_descs: list[Any] = []
 
         # In progress transfers.
@@ -1700,6 +1732,13 @@ class NixlConnectorWorker:
             # then duplicate it logically to be able to index SSM/Conv separately.
             self.num_regions *= 2
 
+        # NOTE (ZhanqiuHu): 3-read mamba uses 4 regions per cache tensor
+        # (x, B, C, ssm).  len(block_len_per_layer) == number of unique
+        # cache tensors, independent of the blocks-first doubling that
+        # num_regions may include.
+        num_unique_cache_tensors = len(self.block_len_per_layer)
+        self._mamba_num_regions = num_unique_cache_tensors * 4 if self._has_mamba else 0
+
         # TODO (NickLucche) Adapt to different descs views (engine_id->tp_rank) to
         # support heterogeneous TP.
         self.num_descs = self.num_regions * self.num_blocks
@@ -1712,6 +1751,9 @@ class NixlConnectorWorker:
 
         self.device_kv_caches = kv_caches
         self.dst_num_blocks[self.engine_id] = self.num_blocks
+        self._mamba_phys_ratio[self.engine_id] = (
+            self._physical_blocks_per_logical_kv_block
+        )
 
         if self._has_mamba:
             logger.info(
@@ -1753,6 +1795,96 @@ class NixlConnectorWorker:
             compatibility_hash=self.compat_hash,
             agent_metadata_bytes=encoder.encode(agent_metadata),
         )
+
+    def _register_mamba_local(
+        self,
+        blocks_data: list[tuple[int, int, int]],
+        base_addresses: list[int],
+        block_size_ratio: int,
+    ):
+        """Register 4 desc regions (x, B, C, ssm) per layer for local mamba
+        blocks, enabling the 3-read transfer with DS conv layout."""
+        assert self._conv_decomp is not None
+        conv_offsets = self._conv_decomp.local_conv_offsets()
+        conv_size = self._mamba_ssm_size[0]
+        ssm_size = self._mamba_ssm_size[1]
+        num_blocks = self._logical_num_blocks * block_size_ratio
+        phys_ratio = self._physical_blocks_per_logical_kv_block
+
+        for i, base_addr in enumerate(base_addresses):
+            page_stride = self.block_len_per_layer[i] // block_size_ratio * phys_ratio
+            for off, sz in conv_offsets:
+                for blk in range(num_blocks):
+                    blocks_data.append(
+                        (base_addr + blk * page_stride + off, sz, self.device_id)
+                    )
+            # SSM temporal state follows the conv state.
+            for blk in range(num_blocks):
+                blocks_data.append(
+                    (
+                        base_addr + blk * page_stride + conv_size,
+                        ssm_size,
+                        self.device_id,
+                    )
+                )
+
+    def _register_mamba_remote(
+        self,
+        blocks_data: list[tuple[int, int, int]],
+        nixl_agent_meta: NixlAgentMetadata,
+        tp_ratio: int,
+    ):
+        """Register 4 remote desc regions (x, B, C, ssm) per layer for
+        the 3-read transfer.  For hetero-TP, each D rank reads only its
+        sub-projection slice from the P rank."""
+        assert self._conv_decomp is not None
+        effective_ratio = max(tp_ratio, 1)
+        # Mamba conv state is always TP-sharded, even when attention KV
+        # is replicated (num_kv_heads < tp_size).
+        local_offset = self.tp_rank % effective_ratio
+        conv_size_remote = nixl_agent_meta.ssm_sizes[0]
+
+        if tp_ratio >= 1:
+            # D_TP >= P_TP: P page is larger, D reads its slice.
+            conv_offsets = self._conv_decomp.remote_conv_offsets(
+                local_offset, effective_ratio
+            )
+            ssm_read_size = self._mamba_ssm_size[1]
+        else:
+            # NOTE (ZhanqiuHu): tp_ratio < 0 means P_TP > D_TP, so P pages
+            # are smaller than D's.  self._conv_decomp has D-sized dimensions,
+            # but we need P-sized offsets.  Scale down by |tp_ratio|.
+            abs_ratio = -tp_ratio
+            xb_p = self._conv_decomp.x_bytes() // abs_ratio
+            bb_p = self._conv_decomp.b_bytes() // abs_ratio
+            conv_offsets = [(0, xb_p), (xb_p, bb_p), (xb_p + bb_p, bb_p)]
+            ssm_read_size = nixl_agent_meta.ssm_sizes[1]
+
+        remote_ratio = self._mamba_phys_ratio.get(
+            nixl_agent_meta.engine_id,
+            self._physical_blocks_per_logical_kv_block,
+        )
+        num_blocks = nixl_agent_meta.num_blocks // remote_ratio
+        device_id = nixl_agent_meta.device_id
+
+        # NOTE (ZhanqiuHu): use per-layer block_lens[i], not [0], in case
+        # block lengths vary across layers (e.g. MLA).
+        for i, base_addr in enumerate(nixl_agent_meta.kv_caches_base_addr):
+            page_stride = nixl_agent_meta.block_lens[i] * remote_ratio
+            for off, sz in conv_offsets:
+                for blk in range(num_blocks):
+                    blocks_data.append(
+                        (base_addr + blk * page_stride + off, sz, device_id)
+                    )
+            # SSM temporal state is also TP-sharded on the heads dimension.
+            for blk in range(num_blocks):
+                ssm_addr = (
+                    base_addr
+                    + blk * page_stride
+                    + conv_size_remote
+                    + local_offset * ssm_read_size
+                )
+                blocks_data.append((ssm_addr, ssm_read_size, device_id))
 
     def register_local_xfer_handler(
         self,
@@ -1822,13 +1954,22 @@ class NixlConnectorWorker:
                 self.device_id,
             )
 
+        # NOTE (ZhanqiuHu): mamba=True path in register_blocks is not used
+        # right now — we use _register_mamba_local instead for the 3-read
+        # approach. However, we might still need this as a fallback for homogeneous TP.
         register_blocks(blocks_data, mamba=False)
         if self._has_mamba:
             assert self.num_descs == len(blocks_data)
-            logger.debug(
-                "Registering additional %s local Mamba blocks", len(blocks_data)
+            # TODO: For homogeneous TP (tp_ratio == 1), the 3-read split is
+            # unnecessary — a single conv desc per block suffices.  Consider
+            # adding a fast path that falls back to the standard 2-region
+            # registration (register_blocks mamba=True) when no hetero-TP
+            # remote has been seen.  Currently we always register 4 regions
+            # because local descs are created before knowing the remote TP.
+            logger.debug("Registering local Mamba descriptors (4 regions/layer)")
+            self._register_mamba_local(
+                blocks_data, local_base_addresses, block_size_ratio
             )
-            register_blocks(blocks_data, mamba=True)
 
         descs = self.nixl_wrapper.get_xfer_descs(blocks_data, self.nixl_memory_type)
         # NIXL_INIT_AGENT to be used for preparations of local descs.
@@ -1914,6 +2055,11 @@ class NixlConnectorWorker:
 
         if engine_id not in self.dst_num_blocks:
             self.dst_num_blocks[engine_id] = nixl_agent_meta.num_blocks
+        if engine_id not in self._mamba_phys_ratio and self._has_mamba:
+            remote_block_len = nixl_agent_meta.block_lens[0]
+            self._mamba_phys_ratio[engine_id] = compute_mamba_phys_ratio(
+                nixl_agent_meta.ssm_sizes, remote_block_len
+            )
 
         # Keep track of remote agent kv caches base addresses.
         self.kv_caches_base_addr[engine_id][remote_tp_rank] = (
@@ -1930,6 +2076,21 @@ class NixlConnectorWorker:
             not self.kv_topo.replicates_kv_cache(engine_id) and tp_ratio > 0
         )
 
+        # Create transfer config (single source of truth for descriptor sizes).
+        if engine_id not in self._transfer_configs and self._has_mamba:
+            self._transfer_configs[engine_id] = create_transfer_config(
+                tp_ratio=tp_ratio,
+                total_num_kv_heads=kv_topo.total_num_kv_heads,
+                d_tp=self.world_size,
+                p_tp=remote_tp_size,
+                d_rank=self.tp_rank,
+                has_mamba=self._has_mamba,
+                use_mla=self.use_mla,
+                d_block_len=self.block_len_per_layer[0],
+                p_block_len=nixl_agent_meta.block_lens[0],
+                is_blocks_first=kv_topo.is_kv_layout_blocks_first,
+            )
+
         logger.debug(
             "Registering remote agent (%s, rank %s) memory regions with tp_ratio %s",
             engine_id,
@@ -1938,29 +2099,69 @@ class NixlConnectorWorker:
         )
 
         ### (Optional) Register local agent memory regions. MLA is not split.
+        transfer_cfg = self._transfer_configs.get(engine_id)
         if (
             tp_ratio < 0
             and not self.use_mla
             and tp_ratio not in self.src_xfer_handles_by_tp_ratio
         ):
-            # Remote tp_size > local tp_size: read from multiple remote ranks.
-            # Logically "split" own regions into |tp_ratio| chunks. Mind that
-            # we only do this once per remote tp_size (replica-friendly).
+            abs_tp = -tp_ratio
             self.src_xfer_handles_by_tp_ratio[tp_ratio] = []
-            for i in range(-tp_ratio):
-                blocks_data = []
-                for memory_region in self.src_blocks_data:
-                    addr, local_block_len, own_tp_rank = memory_region
-                    # Computing block len layer by layer allows for different
-                    # block sizes to be used.
-                    remote_block_len = local_block_len // (-tp_ratio)
-                    addr = addr + i * remote_block_len
-                    blocks_data.append((addr, remote_block_len, own_tp_rank))
-                descs = self.nixl_wrapper.get_xfer_descs(
-                    blocks_data, self.nixl_memory_type
+
+            if transfer_cfg is not None and transfer_cfg.needs_split_handles:
+                # ---- HMA path: FA and Mamba use different split factors ----
+                # Replaces old uniform-divide loop below.  FA entries are
+                # divided by physical_fa_num_reads, Mamba by abs_tp.
+                for p_idx, p_rank in enumerate(transfer_cfg.transfer_targets):
+                    handle_data: list[tuple[int, int, int]] = []
+                    skip_fa = transfer_cfg.should_skip_fa(p_rank)
+                    # When skip_fa, fa_slot=0 is a placeholder; read side
+                    # sends empty block IDs for this P rank's FA groups.
+                    fa_slot = transfer_cfg.fa_head_slot(p_rank) if not skip_fa else 0
+
+                    for j, (addr, local_len, tp) in enumerate(self.src_blocks_data):
+                        if j < self.num_descs:
+                            assert transfer_cfg.physical_fa_num_reads >= 1
+                            fa_chunk = local_len // transfer_cfg.physical_fa_num_reads
+                            handle_data.append(
+                                (addr + fa_slot * fa_chunk, fa_chunk, tp)
+                            )
+                        else:
+                            mamba_chunk = local_len // abs_tp
+                            handle_data.append(
+                                (addr + p_idx * mamba_chunk, mamba_chunk, tp)
+                            )
+
+                    descs = self.nixl_wrapper.get_xfer_descs(
+                        handle_data, self.nixl_memory_type
+                    )
+                    handle = self.nixl_wrapper.prep_xfer_dlist("NIXL_INIT_AGENT", descs)
+                    self.src_xfer_handles_by_tp_ratio[tp_ratio].append(handle)
+
+                logger.info(
+                    "HMA split handles: targets=%s, fa_reads=%s, "
+                    "fa_entry=%s, mamba_reads=%s, num_descs=%s",
+                    transfer_cfg.transfer_targets,
+                    transfer_cfg.physical_fa_num_reads,
+                    transfer_cfg.fa_entry_size,
+                    transfer_cfg.mamba_num_reads,
+                    self.num_descs,
                 )
-                handle = self.nixl_wrapper.prep_xfer_dlist("NIXL_INIT_AGENT", descs)
-                self.src_xfer_handles_by_tp_ratio[tp_ratio].append(handle)
+            else:
+                # ---- Original path: uniform divide by abs_tp ----
+                # (kept for non-HMA models and when FA/mamba reads match)
+                for i in range(abs_tp):
+                    blocks_data = []
+                    for memory_region in self.src_blocks_data:
+                        addr, local_block_len, own_tp_rank = memory_region
+                        remote_block_len = local_block_len // abs_tp
+                        addr = addr + i * remote_block_len
+                        blocks_data.append((addr, remote_block_len, own_tp_rank))
+                    descs = self.nixl_wrapper.get_xfer_descs(
+                        blocks_data, self.nixl_memory_type
+                    )
+                    handle = self.nixl_wrapper.prep_xfer_dlist("NIXL_INIT_AGENT", descs)
+                    self.src_xfer_handles_by_tp_ratio[tp_ratio].append(handle)
 
         ### Register remote agent memory regions
         blocks_data = []
@@ -1984,13 +2185,26 @@ class NixlConnectorWorker:
                     local_block_len = remote_kv_block_len
 
                 if tp_ratio < 0 and not self.use_mla:
-                    # Remote tp is bigger: read a chunk of local region from remote
-                    local_block_len = local_block_len // (-tp_ratio)
-                rank_offset = (
-                    self.tp_rank % tp_ratio * remote_kv_block_len
-                    if indexes_into_remote
-                    else 0
-                )
+                    # OLD: local_block_len = local_block_len // (-tp_ratio)
+                    # NEW: FA divides by physical_fa_num_reads, mamba by abs_tp.
+                    divisor = (
+                        transfer_cfg.physical_fa_num_reads
+                        if transfer_cfg is not None and not mamba
+                        else -tp_ratio
+                    )
+                    local_block_len = local_block_len // divisor
+                # OLD: rank_offset = (
+                #     self.tp_rank % tp_ratio * remote_kv_block_len
+                #     if indexes_into_remote else 0
+                # )
+                # NEW: delegate to HeteroTPTransferConfig which handles
+                # D-replicated case (D_TP > K) with head-based offset.
+                if transfer_cfg is not None:
+                    rank_offset = transfer_cfg.fa_rank_offset(remote_kv_block_len)
+                elif indexes_into_remote:
+                    rank_offset = self.tp_rank % tp_ratio * remote_kv_block_len
+                else:
+                    rank_offset = 0
 
                 # Assume same num_blocks for mamba and fa
                 num_blocks = (
@@ -2021,7 +2235,14 @@ class NixlConnectorWorker:
                     # Apply the same scaling as local_block_len above for when we read
                     # a chunk of local V from `tp_ratio` separate remote workers.
                     if tp_ratio < 0 and not self.use_mla:
-                        second_split = second_split // (-tp_ratio)
+                        # OLD: second_split = second_split // (-tp_ratio)
+                        # NEW: FA divides by physical_fa_num_reads, mamba by abs_tp.
+                        divisor = (
+                            transfer_cfg.physical_fa_num_reads
+                            if transfer_cfg is not None and not mamba
+                            else -tp_ratio
+                        )
+                        second_split = second_split // divisor
                     for block_id in range(num_blocks):
                         block_offset = block_id * page_size
                         addr = base_addr + block_offset + rank_offset
@@ -2043,13 +2264,18 @@ class NixlConnectorWorker:
                 self.tp_rank,
             )
 
+        # NOTE (ZhanqiuHu): same as above - mamba=True path in
+        # register_remote_blocks is unused; _register_mamba_remote handles it.
+        # TODO (ZhanqiuHu): might be worth refactoring so FA and Mamba paths are handled
+        # cleanly (e.g. register_fa_descs / register_mamba_descs).
         register_remote_blocks(blocks_data, mamba=False)
         if self._has_mamba:
-            # Create extra descs for the Mamba "view" of the same KV cache tensors.
-            logger.debug(
-                "Registering additional %s remote Mamba blocks", len(blocks_data)
+            logger.debug("Registering remote Mamba descriptors (4 regions/layer)")
+            self._register_mamba_remote(
+                blocks_data,
+                nixl_agent_meta,
+                tp_ratio,
             )
-            register_remote_blocks(blocks_data, mamba=True)
 
         # Register with NIXL.
         descs = self.nixl_wrapper.get_xfer_descs(blocks_data, self.nixl_memory_type)
@@ -2082,17 +2308,35 @@ class NixlConnectorWorker:
         block_size_ratio = self.kv_topo.block_size_ratio_from_engine_id(
             remote_engine_id
         )
-        # Num kv_heads > tp_size and P TP > D TP case, not supported
-        assert not (tp_ratio < 0 and self.kv_topo.is_kv_replicated(remote_engine_id))
+        # NOTE (ZhanqiuHu): this assertion guards against tp_ratio < 0 with
+        # replicated KV.  For mamba models, conv state is always TP-sharded
+        # even when attention KV is replicated, so skip the check.
+        if not self._has_mamba:
+            assert not (
+                tp_ratio < 0 and self.kv_topo.is_kv_replicated(remote_engine_id)
+            )
+
+        # OLD: D-replicated guard — replaced by head-based fa_rank_offset
+        # in HeteroTPTransferConfig.  Kept for reference.
+        # local_kv_replicated = (
+        #     self.world_size // self.kv_topo.total_num_kv_heads > 1
+        # )
+        # if tp_ratio > 1 and local_kv_replicated:
+        #     raise NotImplementedError(
+        #         f"Hetero-TP with D_TP ({self.world_size}) > num_kv_heads "
+        #         f"({self.kv_topo.total_num_kv_heads}) > P_TP "
+        #         f"({remote_tp_size}) is not yet supported.  The FA "
+        #         f"descriptor offset logic assumes D can split P's KV into "
+        #         f"tp_ratio={tp_ratio} slices, but P only has "
+        #         f"{self.kv_topo.total_num_kv_heads} KV heads."
+        #     )
 
         if self._is_hma_required:
             assert block_size_ratio == 1, (
                 "HMA does not support different remote block size yet"
             )
-        # Mamba additional constraints
-        if self._has_mamba:
-            assert tp_ratio == 1, "Mamba does not support heterogeneous TP yet"
-
+        # Mamba hetero-TP: both tp_ratio > 0 (D_TP > P_TP) and
+        # tp_ratio < 0 (P_TP > D_TP) are supported by the 3-read transfer.
         kv_cache_layout = (
             self.kv_cache_layout
             if not self.use_host_buffer
@@ -2122,11 +2366,14 @@ class NixlConnectorWorker:
         remote_block_len = nixl_agent_meta.block_lens[0]
         if self.use_mla or self.kv_topo.is_kv_replicated(remote_engine_id):
             # With replicated KV cache, only the number of blocks can differ.
-            for i in range(len(self.block_len_per_layer)):
-                assert (
-                    self.block_len_per_layer[i] // block_size_ratio
-                    == nixl_agent_meta.block_lens[i]
-                ), "KV cache sizes must match between P and D when replicated"
+            # NOTE (ZhanqiuHu): HMA hybrid models have TP-dependent block
+            # padding, so this check doesn't hold for mamba models.
+            if not self._has_mamba:
+                for i in range(len(self.block_len_per_layer)):
+                    assert (
+                        self.block_len_per_layer[i] // block_size_ratio
+                        == nixl_agent_meta.block_lens[i]
+                    ), "KV cache sizes must match between P and D when replicated"
         else:
             # When MLA is not used, this is a list of the same block length
             for block_len in nixl_agent_meta.block_lens:
@@ -2134,25 +2381,31 @@ class NixlConnectorWorker:
                     "All remote layers must have the same block size"
                 )
 
-            if tp_ratio > 0:
-                # Remote tp is smaller: remote block_len size is bigger
-                assert (
-                    remote_block_len
-                    == (self.block_len_per_layer[0] * tp_ratio) // block_size_ratio
-                ), (
-                    "Remote P worker KV layer cache must be of shape [2, N, "
-                    "local_kv_heads*tp_ratio, page_size, head_dim] and same dtype."
-                )  # noqa: E501
-            else:
-                assert block_size_ratio == 1, (
-                    "Different local/remote block sizes are not supported when"
-                    " P TP > D TP."
-                )
-                # Remote tp is bigger: remote block_len size is smaller
-                assert remote_block_len == self.block_len_per_layer[0] // (-tp_ratio), (
-                    "Remote P worker KV layer cache must be of shape [2, N, "
-                    "local_kv_heads/tp_ratio, page_size, head_dim] and same dtype."
-                )  # noqa: E501
+            # HMA hybrid models (mamba+attention) pad block_len to
+            # max(attn_page, mamba_page), so the linear tp_ratio scaling
+            # assumption only holds for pure-attention models.
+            if not self._has_mamba:
+                if tp_ratio > 0:
+                    assert (
+                        remote_block_len
+                        == (self.block_len_per_layer[0] * tp_ratio) // block_size_ratio
+                    ), (
+                        "Remote P worker KV layer cache must be of shape [2, N,"
+                        " local_kv_heads*tp_ratio, page_size, head_dim] and "
+                        "same dtype."
+                    )
+                else:
+                    assert block_size_ratio == 1, (
+                        "Different local/remote block sizes are not supported"
+                        " when P TP > D TP."
+                    )
+                    assert remote_block_len == self.block_len_per_layer[0] // (
+                        -tp_ratio
+                    ), (
+                        "Remote P worker KV layer cache must be of shape [2, N,"
+                        " local_kv_heads/tp_ratio, page_size, head_dim] and "
+                        "same dtype."
+                    )
 
         # TP workers that handhshake with same remote have same #blocks.
         assert self.dst_num_blocks[remote_engine_id] == nixl_agent_meta.num_blocks
@@ -2455,9 +2708,8 @@ class NixlConnectorWorker:
                 meta.local_block_ids
             )
             assert meta.remote is not None
-            meta.remote.block_ids = self._logical_to_kernel_block_ids(
-                meta.remote.block_ids
-            )
+            # Remote block IDs are kept logical here; expanded in
+            # _read_blocks_for_req using the remote engine's phys ratio.
             remote_engine_id = meta.remote.engine_id
             logger.debug(
                 "start_load_kv for request %s from remote engine %s. "
@@ -2509,6 +2761,16 @@ class NixlConnectorWorker:
             meta.remote.engine_id
         )
         tp_ratio = self.kv_topo.tp_ratio_from_engine_id(meta.remote.engine_id)
+
+        # Expand remote logical → kernel block IDs using REMOTE phys ratio,
+        # which may differ from local under HMA padding.
+        remote_ratio = self._mamba_phys_ratio.get(
+            meta.remote.engine_id,
+            self._physical_blocks_per_logical_kv_block,
+        )
+        meta.remote.block_ids = self._logical_to_remote_kernel_block_ids(
+            meta.remote.block_ids, remote_ratio
+        )
         # D may have to perform multiple reads from different remote ranks.
         for i, remote_rank in enumerate(remote_ranks):
             if self.use_mla and tp_ratio < 0 and i > 0:
@@ -2542,12 +2804,35 @@ class NixlConnectorWorker:
             remote_xfer_side_handle = self.dst_xfer_side_handles[meta.remote.engine_id][
                 remote_rank
             ]
+
+            # For HMA models: P ranks outside fa_read_targets only
+            # contribute mamba data.  Empty FA groups so NIXL skips them.
+            transfer_cfg = self._transfer_configs.get(meta.remote.engine_id)
+            skip_fa = transfer_cfg is not None and transfer_cfg.should_skip_fa(
+                remote_rank
+            )
+            if skip_fa:
+                num_groups = len(meta.local_physical_block_ids)
+                local_ids: BlockIds = [
+                    []
+                    if not self._is_mamba_group[g]
+                    else meta.local_physical_block_ids[g]
+                    for g in range(num_groups)
+                ]
+                remote_ids: BlockIds = [
+                    [] if not self._is_mamba_group[g] else meta.remote.block_ids[g]
+                    for g in range(num_groups)
+                ]
+            else:
+                local_ids = meta.local_physical_block_ids
+                remote_ids = meta.remote.block_ids
+
             self._read_blocks(
                 request_id=req_id,
                 dst_engine_id=meta.remote.engine_id,
                 remote_request_id=meta.remote.request_id,
-                local_block_ids=meta.local_physical_block_ids,
-                remote_block_ids=meta.remote.block_ids,
+                local_block_ids=local_ids,
+                remote_block_ids=remote_ids,
                 remote_rank=remote_rank,
                 local_xfer_side_handle=local_xfer_side_handle,
                 remote_xfer_side_handle=remote_xfer_side_handle,
@@ -2647,9 +2932,13 @@ class NixlConnectorWorker:
         for i, remote_group in enumerate(remote_block_ids):
             num_remote_blocks = len(remote_group)
             num_local_blocks = len(local_block_ids[i])
-            assert num_local_blocks <= num_remote_blocks
+            is_mamba = self._has_mamba and self._is_mamba_group[i]
+            if not is_mamba:
+                assert num_local_blocks <= num_remote_blocks
             # Partial prefix cache hit: just read uncomputed blocks.
-            if num_local_blocks < num_remote_blocks:
+            # Skip mamba groups — their blocks represent full state (conv+ssm),
+            # not per-token data, so trimming would corrupt the transfer.
+            if num_local_blocks < num_remote_blocks and not is_mamba:
                 remote_block_ids[i] = remote_group[-num_local_blocks:]
 
         # NOTE (nicolo) With homogeneous TP, each TP worker loads KV from
@@ -2765,16 +3054,24 @@ class NixlConnectorWorker:
             # This is like having two "low-level views" of the same storage.
             # `num_fa_descs` offset must be computed per-engine since P and D can
             # have different num_blocks (and thus different FA descs counts).
-            ratio = self._physical_blocks_per_logical_kv_block
-            # SSM may register fewer num_blocks than FA
+            ratio = self._mamba_phys_ratio.get(
+                engine_id, self._physical_blocks_per_logical_kv_block
+            )
             logical_blocks = num_blocks // ratio
             num_fa_descs = self.num_regions * num_blocks
+            # 3-read mamba: 4 regions per layer (x, B, C, ssm).
+            mamba_region_ids = np.arange(self._mamba_num_regions)[:, None]
             all_descs = []
             for i, group in enumerate(block_ids):
-                stride = logical_blocks if self._is_mamba_group[i] else num_blocks
                 group_arr = np.asarray(group)[None, :]
-                offset = num_fa_descs if self._is_mamba_group[i] else 0
-                all_descs.append((region_ids * stride + group_arr + offset).flatten())
+                if self._is_mamba_group[i]:
+                    all_descs.append(
+                        (
+                            mamba_region_ids * logical_blocks + group_arr + num_fa_descs
+                        ).flatten()
+                    )
+                else:
+                    all_descs.append((region_ids * num_blocks + group_arr).flatten())
             return np.concatenate(all_descs)
 
     def _logical_to_kernel_block_ids(self, block_ids: BlockIds) -> BlockIds:
@@ -2801,6 +3098,36 @@ class NixlConnectorWorker:
             else group
             for i, group in enumerate(block_ids)
         ]
+
+    def _logical_to_remote_kernel_block_ids(
+        self, block_ids: BlockIds, remote_ratio: int
+    ) -> BlockIds:
+        """Map logical block IDs to physical kernel block IDs on the remote.
+
+        Args:
+            block_ids: per-group lists of logical block IDs.
+            remote_ratio: remote engine's physical blocks per logical block.
+
+        Returns:
+            Same structure with FA groups expanded (each logical block L
+            becomes kernel blocks [L*remote_ratio .. L*remote_ratio +
+            local_ratio - 1]).  Mamba groups are passed through unchanged.
+        """
+        local_ratio = self._physical_blocks_per_logical_kv_block
+        if remote_ratio == 1:
+            return block_ids
+        local_arange = np.arange(local_ratio).reshape(1, -1)
+        group_specs = self.kv_cache_config.kv_cache_groups
+        result: list[list[int]] = []
+        for i, group in enumerate(block_ids):
+            if not isinstance(group_specs[i].kv_cache_spec, MambaSpec):
+                arr = np.array(group).reshape(-1, 1)
+                expanded = (arr * remote_ratio + local_arange).flatten()
+                result.append(expanded.tolist())
+            else:
+                # Mamba blocks are 1:1 logical-to-physical (no expansion).
+                result.append(group)
+        return result
 
     def get_backend_aware_kv_block_len(
         self, layer_idx: int, first_split: bool = True, mamba_view: bool = False
