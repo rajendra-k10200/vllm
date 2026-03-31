@@ -5,6 +5,10 @@ import torch.nn as nn
 from vllm.config import ModelConfig
 from vllm.config.load import LoadConfig
 from vllm.model_executor.model_loader.base_loader import BaseModelLoader
+from vllm.model_executor.model_loader.reload.layerwise import (
+    _layerwise_process,
+    get_layerwise_info,
+)
 from vllm.model_executor.model_loader.weight_utils import initialize_dummy_weights
 
 
@@ -23,6 +27,13 @@ class DummyModelLoader(BaseModelLoader):
         pass  # Nothing to download
 
     def load_weights(self, model: nn.Module, model_config: ModelConfig) -> None:
-        # NOTE(woosuk): For accurate performance evaluation, we assign
-        # random values to the weights.
-        initialize_dummy_weights(model, model_config)
+        # handle online quantization layers
+        for layer in model.modules():
+            info = get_layerwise_info(layer)
+            if info.can_load():
+                # online quant: materialize, apply dummy weights, and quantize
+                _layerwise_process(layer, info)
+            else:
+                # NOTE(woosuk): For accurate performance evaluation, we
+                # assign random values to the weights.
+                initialize_dummy_weights(layer, model_config)
