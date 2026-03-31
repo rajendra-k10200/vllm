@@ -21,6 +21,7 @@ from vllm.model_executor.layers.quantization.utils.quant_utils import (
 )
 from vllm.platforms import current_platform
 from vllm.utils.math_utils import round_up
+from vllm.utils.torch_utils import _USE_LAYERNAME, _encode_layer_name
 
 from ..fx_utils import is_func
 from ..inductor_pass import enable_fake_mode
@@ -136,6 +137,12 @@ class AttentionFp8StaticQuantPattern(AttentionQuantPattern):
         self.quant_matcher = MatcherQuantFP8(quant_key)
 
     def _register(self, pm_pass: PatternMatcherPass) -> None:
+        # When _USE_LAYERNAME is enabled (torch >= 2.11), layer_name is
+        # passed as an explicit pattern input so the pattern matcher
+        # treats it as a wildcard matching hoisted LayerName placeholders.
+        # Otherwise it stays as a closure constant.
+        _ln = _encode_layer_name(self.layer_name)
+
         def pattern(
             q: torch.Tensor,
             k: torch.Tensor,
@@ -143,6 +150,7 @@ class AttentionFp8StaticQuantPattern(AttentionQuantPattern):
             output_attn: torch.Tensor,
             scale: torch.Tensor,
             kv_cache_dummy_dep: torch.Tensor,
+            layer_name=_ln,
         ) -> torch.Tensor:
             at1 = auto_functionalized(
                 ATTN_OP,
@@ -150,7 +158,7 @@ class AttentionFp8StaticQuantPattern(AttentionQuantPattern):
                 key=k,
                 value=v,
                 output=output_attn,
-                layer_name=self.layer_name,
+                layer_name=layer_name,
                 output_scale=None,
                 output_block_scale=None,
                 kv_cache_dummy_dep=kv_cache_dummy_dep,
@@ -168,6 +176,7 @@ class AttentionFp8StaticQuantPattern(AttentionQuantPattern):
             output_attn: torch.Tensor,
             scale: torch.Tensor,
             kv_cache_dummy_dep: torch.Tensor,
+            layer_name=_ln,
         ) -> torch.Tensor:
             # attn output in quant_dtype
             output_attn = torch.empty(
@@ -181,7 +190,7 @@ class AttentionFp8StaticQuantPattern(AttentionQuantPattern):
                 key=k,
                 value=v,
                 output=output_attn,
-                layer_name=self.layer_name,
+                layer_name=layer_name,
                 output_scale=scale,
                 output_block_scale=None,
                 kv_cache_dummy_dep=kv_cache_dummy_dep,
@@ -196,6 +205,11 @@ class AttentionFp8StaticQuantPattern(AttentionQuantPattern):
             empty_fp32(1, 1),  # scale
             self.empty(0),  # kv_cache_dummy_dep
         ]
+        if _USE_LAYERNAME:
+            inputs.append(_ln)
+            sw = None
+        else:
+            sw = {"layer_name": _ln}
 
         pm.register_replacement(
             pattern,
@@ -207,6 +221,7 @@ class AttentionFp8StaticQuantPattern(AttentionQuantPattern):
                 AttentionQuantPattern.remove_noop_permutes,
             ),
             pm_pass,
+            scalar_workaround=sw,
         )
 
 
@@ -224,6 +239,8 @@ class AttentionNvfp4QuantPattern(AttentionQuantPattern):
         super().__init__(layer, kNvfp4Dynamic, dtype)
 
     def _register(self, pm_pass: PatternMatcherPass) -> None:
+        _ln = _encode_layer_name(self.layer_name)
+
         def pattern(
             q: torch.Tensor,
             k: torch.Tensor,
@@ -233,6 +250,7 @@ class AttentionNvfp4QuantPattern(AttentionQuantPattern):
             output_scale: torch.Tensor,
             input_scale: torch.Tensor,
             kv_cache_dummy_dep: torch.Tensor,
+            layer_name=_ln,
         ) -> tuple[torch.Tensor, torch.Tensor]:
             at1 = auto_functionalized(
                 ATTN_OP,
@@ -240,7 +258,7 @@ class AttentionNvfp4QuantPattern(AttentionQuantPattern):
                 key=k,
                 value=v,
                 output=output_attn,
-                layer_name=self.layer_name,
+                layer_name=layer_name,
                 output_scale=None,
                 output_block_scale=None,
                 kv_cache_dummy_dep=kv_cache_dummy_dep,
@@ -268,14 +286,13 @@ class AttentionNvfp4QuantPattern(AttentionQuantPattern):
             output_scale: torch.Tensor,
             input_scale: torch.Tensor,
             kv_cache_dummy_dep: torch.Tensor,
+            layer_name=_ln,
         ) -> tuple[torch.Tensor, torch.Tensor]:
-            # attention output in quant_dtype
             output_attn = torch.empty(
                 [q.shape[0], self.num_heads, self.head_size // 2],
                 dtype=self.quant_dtype,
                 device=q.device,
             )
-            # attention output block scale
             output_scale_view = torch.ops.aten.view.dtype(output_scale, FP8_DTYPE)
             at2 = auto_functionalized(
                 ATTN_OP,
@@ -283,7 +300,7 @@ class AttentionNvfp4QuantPattern(AttentionQuantPattern):
                 key=k,
                 value=v,
                 output=output_attn,
-                layer_name=self.layer_name,
+                layer_name=layer_name,
                 output_scale=input_scale,
                 output_block_scale=output_scale_view,
                 kv_cache_dummy_dep=kv_cache_dummy_dep,
@@ -303,6 +320,11 @@ class AttentionNvfp4QuantPattern(AttentionQuantPattern):
             empty_fp32(1, 1),  # input_scale
             self.empty(0),  # kv_cache_dummy_dep
         ]
+        if _USE_LAYERNAME:
+            inputs.append(_ln)
+            sw = None
+        else:
+            sw = {"layer_name": _ln}
 
         pm.register_replacement(
             pattern,
@@ -314,6 +336,7 @@ class AttentionNvfp4QuantPattern(AttentionQuantPattern):
                 AttentionQuantPattern.remove_noop_permutes,
             ),
             pm_pass,
+            scalar_workaround=sw,
         )
 
 
