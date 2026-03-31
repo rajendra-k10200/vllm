@@ -117,20 +117,36 @@ class CoreEngineProcManager:
 
         self.processes: list[BaseProcess] = []
         local_dp_ranks = []
+        if current_platform.is_cpu() and common_kwargs["vllm_config"].parallel_config.tensor_parallel_size == 1:
+            om = current_platform.get_omp_manager()
+        else:
+            om = None
         for index in range(local_engine_count):
             local_index = local_start_index + index
             global_index = start_index + index
-
             # Start EngineCore in background process.
             local_dp_ranks.append(local_index)
-            self.processes.append(
-                context.Process(
-                    target=EngineCoreProc.run_engine_core,
-                    name=f"EngineCore_DP{global_index}" if is_dp else "EngineCore",
-                    kwargs=common_kwargs
-                    | {"dp_rank": global_index, "local_dp_rank": local_index},
+            if om is not None:
+                logger.info("Configured OMP PLACES %s", str(om.omp_places))
+                self.processes.append(
+                    om.run(
+                        context.Process,
+                        target=EngineCoreProc.run_engine_core,
+                        name=f"EngineCore_DP{global_index}" if is_dp else "EngineCore",
+                        kwargs=common_kwargs
+                        | {"dp_rank": global_index, "local_dp_rank": local_index},
+                    )
                 )
-            )
+            else:
+                self.processes.append(
+                    context.Process(
+                        target=EngineCoreProc.run_engine_core,
+                        name=f"EngineCore_DP{global_index}" if is_dp else "EngineCore",
+                        kwargs=common_kwargs
+                        | {"dp_rank": global_index, "local_dp_rank": local_index},
+                    )
+                )
+
 
         self._finalizer = weakref.finalize(self, shutdown, self.processes)
         self.manager_stopped = threading.Event()
