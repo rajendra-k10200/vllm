@@ -112,6 +112,7 @@ from vllm.v1.sample.logits_processor import LogitsProcessor
 from vllm.version import __version__ as VLLM_VERSION
 
 if TYPE_CHECKING:
+    from vllm.config.quantization import QuantizationConfig
     from vllm.model_executor.layers.quantization import QuantizationMethods
     from vllm.model_executor.model_loader import LoadFormats
     from vllm.usage.usage_lib import UsageContext
@@ -482,6 +483,7 @@ class EngineArgs:
     hf_overrides: HfOverrides = get_field(ModelConfig, "hf_overrides")
     tokenizer_revision: str | None = ModelConfig.tokenizer_revision
     quantization: QuantizationMethods | str | None = ModelConfig.quantization
+    quantization_config: "dict[str, Any] | QuantizationConfig | None" = None
     allow_deprecated_quantization: bool = ModelConfig.allow_deprecated_quantization
     enforce_eager: bool = ModelConfig.enforce_eager
     disable_custom_all_reduce: bool = ParallelConfig.disable_custom_all_reduce
@@ -657,6 +659,54 @@ class EngineArgs:
             self.weight_transfer_config = WeightTransferConfig(
                 **self.weight_transfer_config
             )
+        from vllm.config.quantization import (
+            OnlineQuantScheme,
+            QuantizationConfig,
+        )
+
+        # If quantization is an online quant scheme (e.g. 'fp8_tensorwise'),
+        # resolve it into quantization_config before casting.
+        online_quant_schemes = {s.value for s in OnlineQuantScheme}
+        if self.quantization in online_quant_schemes:
+            scheme = OnlineQuantScheme(self.quantization)
+            args = self.quantization_config
+
+            if args is None:
+                self.quantization_config = {
+                    "global_scheme": scheme.value,
+                }
+            elif isinstance(args, QuantizationConfig):
+                if args.global_scheme is None:
+                    args.global_scheme = scheme
+                elif args.global_scheme != scheme:
+                    raise ValueError(
+                        f"quantization={self.quantization!r} conflicts with "
+                        f"quantization_config.global_scheme="
+                        f"{args.global_scheme.value!r}. "
+                        f"These must match when both are specified."
+                    )
+            elif isinstance(args, dict):
+                existing = args.get("global_scheme")
+                if existing is None:
+                    args["global_scheme"] = scheme.value
+                else:
+                    # Coerce to enum for comparison
+                    existing_scheme = (
+                        OnlineQuantScheme(existing)
+                        if isinstance(existing, str)
+                        else existing
+                    )
+                    if existing_scheme != scheme:
+                        raise ValueError(
+                            f"quantization={self.quantization!r} conflicts "
+                            f"with quantization_config"
+                            f"['global_scheme']={existing!r}. "
+                            f"These must match when both are specified."
+                        )
+
+        # Cast dict to QuantizationConfig
+        if isinstance(self.quantization_config, dict):
+            self.quantization_config = QuantizationConfig(**self.quantization_config)
         # Setup plugins
         from vllm.plugins import load_general_plugins
 
@@ -1426,6 +1476,7 @@ class EngineArgs:
             tokenizer_revision=self.tokenizer_revision,
             max_model_len=self.max_model_len,
             quantization=self.quantization,
+            quantization_config=self.quantization_config,
             allow_deprecated_quantization=self.allow_deprecated_quantization,
             enforce_eager=self.enforce_eager,
             enable_return_routed_experts=self.enable_return_routed_experts,
