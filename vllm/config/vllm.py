@@ -95,9 +95,13 @@ def enable_norm_fusion(cfg: "VllmConfig") -> bool:
     """Enable if either RMS norm or quant FP8 custom op is active;
     otherwise Inductor handles fusion."""
 
-    return cfg.compilation_config.is_custom_op_enabled(
-        "rms_norm"
-    ) or cfg.compilation_config.is_custom_op_enabled("quant_fp8")
+    return (
+        cfg.compilation_config.is_custom_op_enabled("rms_norm")
+        or cfg.compilation_config.is_custom_op_enabled("quant_fp8")
+    ) and not (
+        # NVFP4 fusion is disabled by default until kernel perf is tuned
+        cfg.model_config is not None and cfg.model_config.is_nvfp4_quantized()
+    )
 
 
 def enable_act_fusion(cfg: "VllmConfig") -> bool:
