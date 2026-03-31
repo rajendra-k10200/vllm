@@ -9,10 +9,7 @@ from vllm.model_executor.model_loader.reload.layerwise import (
     _layerwise_process,
     get_layerwise_info,
 )
-from vllm.model_executor.model_loader.reload.utils import get_layer_tensors
-from vllm.model_executor.model_loader.weight_utils import (
-    initialize_single_dummy_weight,
-)
+from vllm.model_executor.model_loader.weight_utils import initialize_dummy_weights
 
 
 class DummyModelLoader(BaseModelLoader):
@@ -30,14 +27,13 @@ class DummyModelLoader(BaseModelLoader):
         pass  # Nothing to download
 
     def load_weights(self, model: nn.Module, model_config: ModelConfig) -> None:
-        # NOTE(woosuk): For accurate performance evaluation, we assign
-        # random values to the weights.
+        # handle online quantization layers
         for layer in model.modules():
             info = get_layerwise_info(layer)
             if info.can_load():
-                # materialize the layer, apply dummy weights, and run quantization.
+                # online quant: materialize, apply dummy weights, and quantize
                 _layerwise_process(layer, info)
             else:
-                # simulate weight loading
-                for tensor in get_layer_tensors(layer).values():
-                    initialize_single_dummy_weight(tensor)
+                # NOTE(woosuk): For accurate performance evaluation, we
+                # assign random values to the weights.
+                initialize_dummy_weights(layer, model_config)
