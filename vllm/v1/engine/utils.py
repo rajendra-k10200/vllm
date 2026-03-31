@@ -3,6 +3,7 @@
 
 import contextlib
 import os
+import socket as stdlib_socket
 import threading
 import weakref
 from collections.abc import Callable, Iterator
@@ -22,7 +23,11 @@ from vllm.config import CacheConfig, ParallelConfig, VllmConfig
 from vllm.logger import init_logger
 from vllm.platforms import current_platform
 from vllm.ray.ray_env import get_env_vars_to_copy
-from vllm.utils.network_utils import get_open_zmq_ipc_path, zmq_socket_ctx
+from vllm.utils.network_utils import (
+    get_open_zmq_ipc_path,
+    get_tcp_uri,
+    zmq_socket_ctx,
+)
 from vllm.utils.system_utils import get_mp_context
 from vllm.v1.engine.coordinator import DPCoordinator
 from vllm.v1.executor import Executor
@@ -66,6 +71,25 @@ class EngineZmqAddresses:
     # Not used by engine, just relayed to front-end in handshake response.
     # Only required for external DP LB case.
     frontend_stats_publish_address: str | None = None
+
+    def release_held_ports(self) -> None:
+        """Release pre-bound TCP sockets right before ZMQ binds.
+
+        Sockets are stored as a plain attribute (not a dataclass field)
+        to avoid breaking msgspec serialization in the handshake path.
+        """
+        for s in getattr(self, '_held_sockets', []):
+            s.close()
+        self._held_sockets = []
+
+    def __getstate__(self):
+        # Exclude held sockets from pickling (e.g. Ray actor serialization).
+        state = self.__dict__.copy()
+        state.pop('_held_sockets', None)
+        return state
+
+    def __setstate__(self, state):
+        self.__dict__.update(state)
 
 
 @dataclass
@@ -518,6 +542,7 @@ class CoreEngineActorManager:
         # bundles collected for a single DP rank from multiple nodes,
         # for "span" pack strategy
         collected_bundles = []
+        first_node_in_pg = ""
         for node_resources in nodes:
             node_ip_keys = [
                 key
@@ -566,6 +591,8 @@ class CoreEngineActorManager:
             for i in range(dp_size_to_allocate):
                 device_bundle = [{device_str: 1.0, "node:" + node_ip: 0.001}]
                 if pack_strategy == "span":
+                    if not collected_bundles:
+                        first_node_in_pg = node_ip
                     collected_bundles += device_bundle * n_device_on_node
                     assert len(collected_bundles) <= world_size, (
                         "collected_bundles should be <= world_size, "
@@ -576,8 +603,12 @@ class CoreEngineActorManager:
                     if len(collected_bundles) < world_size:
                         continue
 
-                    bundles = collected_bundles + [{"CPU": 1.0}]
+                    bundles = collected_bundles + [
+                        {"CPU": 1.0,
+                         f"node:{first_node_in_pg}": 0.001}
+                    ]
                     collected_bundles = []
+                    first_node_in_pg = ""
                 else:
                     bundles = device_bundle * world_size + [{"CPU": 1.0}]
 
@@ -918,16 +949,35 @@ def get_engine_zmq_addresses(
     if parallel_config.enable_elastic_ep:
         client_local_only = False
 
-    return EngineZmqAddresses(
-        inputs=[
-            get_engine_client_zmq_addr(client_local_only, host)
-            for _ in range(num_api_servers)
-        ],
-        outputs=[
-            get_engine_client_zmq_addr(client_local_only, host)
-            for _ in range(num_api_servers)
-        ],
+    if client_local_only:
+        return EngineZmqAddresses(
+            inputs=[
+                get_open_zmq_ipc_path() for _ in range(num_api_servers)
+            ],
+            outputs=[
+                get_open_zmq_ipc_path() for _ in range(num_api_servers)
+            ],
+        )
+
+    # TCP path: batch-allocate ports and hold sockets to prevent
+    # TOCTOU race between allocation and ZMQ bind (see parallel.py:483).
+    count = num_api_servers * 2
+    held: list[stdlib_socket.socket] = []
+    ports: list[int] = []
+    for _ in range(count):
+        s = stdlib_socket.socket(stdlib_socket.AF_INET, stdlib_socket.SOCK_STREAM)
+        s.bind(("", 0))
+        ports.append(s.getsockname()[1])
+        held.append(s)
+
+    addrs = EngineZmqAddresses(
+        inputs=[get_tcp_uri(host, p) for p in ports[:num_api_servers]],
+        outputs=[get_tcp_uri(host, p) for p in ports[num_api_servers:]],
     )
+    # Store as plain attribute (not a dataclass field) so msgspec
+    # serialization in the handshake path doesn't try to encode sockets.
+    addrs._held_sockets = held
+    return addrs
 
 
 @contextlib.contextmanager
