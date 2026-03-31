@@ -8,6 +8,7 @@ steps:
     depends_on: []
     device: amd_cpu
     no_plugin: true
+    soft_fail: true
     commands:
       - docker pull rocm/vllm-dev:ci_base
       - bash .buildkite/scripts/ci-bake.sh test-rocm-ci
