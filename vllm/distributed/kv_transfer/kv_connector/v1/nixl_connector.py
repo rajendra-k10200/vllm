@@ -48,8 +48,10 @@ from vllm.distributed.kv_transfer.kv_connector.v1.metrics import (
     PromMetricT,
 )
 from vllm.distributed.parallel_state import (
+    get_dcp_group,
     get_tensor_model_parallel_rank,
     get_tensor_model_parallel_world_size,
+    get_tp_group,
 )
 from vllm.forward_context import ForwardContext
 from vllm.logger import init_logger
@@ -90,8 +92,9 @@ ReqId = str
 # Version History:
 #   1: Initial version with compatibility checking
 #   2: Add remote_request_id to kv_transfer_params
+#   3: Add DCP metadata to handshake and kv_transfer_params
 #
-NIXL_CONNECTOR_VERSION: int = 2
+NIXL_CONNECTOR_VERSION: int = 3
 
 GET_META_MSG = b"get_meta_msg"
 
@@ -166,6 +169,8 @@ class NixlAgentMetadata:
     kv_cache_layout: str
     block_size: int
     ssm_sizes: tuple[int, int]
+    dcp_size: int = 1
+    dcp_rank: int = 0
 
 
 @dataclass
@@ -264,7 +269,18 @@ class ReqMeta:
     # To be used when logical block size does not match the kernel block size
     local_physical_block_ids: BlockIds
     tp_size: int
+    dcp_size: int = 1
+    local_num_computed_tokens: int = 0
     remote: RemoteMeta | None = None
+
+
+@dataclass
+class RemoteReadPlan:
+    remote_engine_id: EngineId
+    remote_tp_ranks: list[int]
+    duplicate_remote_tp_ranks_by_primary: dict[int, list[int]]
+    tp_ratio: int
+    remote_dcp_size: int
 
 
 class NixlConnectorMetadata(KVConnectorMetadata):
@@ -279,12 +295,15 @@ class NixlConnectorMetadata(KVConnectorMetadata):
         self,
         local_block_ids: BlockIds,
         kv_transfer_params: dict[str, Any],
+        local_num_computed_tokens: int = 0,
     ) -> ReqMeta:
         return ReqMeta(
             local_block_ids=local_block_ids,
             local_physical_block_ids=local_block_ids,
             # P workers don't need to receive tp_size from proxy here.
             tp_size=kv_transfer_params.get("tp_size", 1),
+            dcp_size=kv_transfer_params.get("dcp_size", 1),
+            local_num_computed_tokens=local_num_computed_tokens,
         )
 
     def add_new_req_to_save(
@@ -302,8 +321,13 @@ class NixlConnectorMetadata(KVConnectorMetadata):
         request_id: ReqId,
         local_block_ids: BlockIds,
         kv_transfer_params: dict[str, Any],
+        local_num_computed_tokens: int = 0,
     ):
-        req = self._add_new_req(local_block_ids, kv_transfer_params)
+        req = self._add_new_req(
+            local_block_ids,
+            kv_transfer_params,
+            local_num_computed_tokens=local_num_computed_tokens,
+        )
         req.remote = RemoteMeta(
             block_ids=kv_transfer_params["remote_block_ids"],
             engine_id=kv_transfer_params["remote_engine_id"],
@@ -402,11 +426,15 @@ class NixlConnector(KVConnectorBase_V1, SupportsHMA):
         )
 
     def update_state_after_alloc(
-        self, request: "Request", blocks: "KVCacheBlocks", num_external_tokens: int
+        self,
+        request: "Request",
+        blocks: "KVCacheBlocks",
+        num_external_tokens: int,
+        num_computed_tokens: int | None = None,
     ):
         assert self.connector_scheduler is not None
         return self.connector_scheduler.update_state_after_alloc(
-            request, blocks, num_external_tokens
+            request, blocks, num_external_tokens, num_computed_tokens
         )
 
     def build_connector_meta(
@@ -589,7 +617,7 @@ class NixlConnectorScheduler:
         # Requests that need to start recv/send.
         # New requests are added by update_state_after_alloc in
         # the scheduler. Used to make metadata passed to Worker.
-        self._reqs_need_recv: dict[ReqId, tuple[Request, BlockIds]] = {}
+        self._reqs_need_recv: dict[ReqId, tuple[Request, BlockIds, int]] = {}
         self._reqs_need_save: dict[ReqId, Request] = {}
         # Reqs to send and their expiration time
         self._reqs_need_send: dict[ReqId, float] = {}
@@ -796,13 +824,19 @@ class NixlConnectorScheduler:
         return 0, False
 
     def update_state_after_alloc(
-        self, request: "Request", blocks: "KVCacheBlocks", num_external_tokens: int
+        self,
+        request: "Request",
+        blocks: "KVCacheBlocks",
+        num_external_tokens: int,
+        num_computed_tokens: int | None = None,
     ):
         params = request.kv_transfer_params
         logger.debug(
             "NIXLConnector update_state_after_alloc: "
-            "num_external_tokens=%s, kv_transfer_params=%s",
+            "num_external_tokens=%s num_computed_tokens=%s, "
+            "kv_transfer_params=%s",
             num_external_tokens,
+            num_computed_tokens,
             params,
         )
 
@@ -844,6 +878,7 @@ class NixlConnectorScheduler:
                     self._reqs_need_recv[request.request_id] = (
                         request,
                         local_block_ids,
+                        num_computed_tokens or 0,
                     )
 
                 else:
@@ -899,12 +934,17 @@ class NixlConnectorScheduler:
         meta = NixlConnectorMetadata()
 
         # Loop through scheduled reqs and convert to ReqMeta.
-        for req_id, (req, block_ids) in self._reqs_need_recv.items():
+        for req_id, (
+            req,
+            block_ids,
+            local_num_computed_tokens,
+        ) in self._reqs_need_recv.items():
             assert req.kv_transfer_params is not None
             meta.add_new_req_to_recv(
                 request_id=req_id,
                 local_block_ids=block_ids,
                 kv_transfer_params=req.kv_transfer_params,
+                local_num_computed_tokens=local_num_computed_tokens,
             )
 
         if self.use_host_buffer:
@@ -951,7 +991,7 @@ class NixlConnectorScheduler:
             # To avoid stranding the prefill blocks in the prefill instance,
             # we must add empty block_ids to _reqs_need_recv so that our
             # worker side will notify and free blocks in the prefill instance.
-            self._reqs_need_recv[request.request_id] = (request, [])
+            self._reqs_need_recv[request.request_id] = (request, [], 0)
             params["do_remote_prefill"] = False
             return False, None
 
@@ -995,6 +1035,7 @@ class NixlConnectorScheduler:
             remote_host=self.side_channel_host,
             remote_port=self.side_channel_port,
             tp_size=self.vllm_config.parallel_config.tensor_parallel_size,
+            dcp_size=self.vllm_config.parallel_config.decode_context_parallel_size,
         )
 
 
@@ -1089,6 +1130,7 @@ class NixlConnectorWorker:
         self.nixl_wrapper = NixlWrapper(str(uuid.uuid4()), config)
         # Map of engine_id -> {rank0: agent_name0, rank1: agent_name1..}.
         self._remote_agents: dict[EngineId, dict[int, str]] = defaultdict(dict)
+        self._remote_dcp_ranks: dict[EngineId, dict[int, int]] = defaultdict(dict)
 
         # Metadata.
         self.engine_id: EngineId = engine_id
@@ -1096,6 +1138,23 @@ class NixlConnectorWorker:
         self.world_size = get_tensor_model_parallel_world_size()
 
         self.num_blocks = kv_cache_config.num_blocks
+        self.tp_group = get_tp_group()
+        self.dcp_size = (
+            self.vllm_config.parallel_config.decode_context_parallel_size or 1
+        )
+        self.dcp_rank = 0
+        if self.dcp_size > 1:
+            try:
+                dcp_group = get_dcp_group()
+            except AssertionError:
+                logger.debug(
+                    "DCP size is %d in config but DCP group is not initialized; "
+                    "defaulting to dcp_rank=0 for NIXL handshake setup.",
+                    self.dcp_size,
+                )
+            else:
+                self.dcp_size = dcp_group.world_size
+                self.dcp_rank = dcp_group.rank_in_group
         self.enable_permute_local_kv = False
 
         # KV Caches and nixl tracking data.
@@ -1178,6 +1237,7 @@ class NixlConnectorWorker:
         # [req_id -> list[handle]]
         self._recving_metadata: dict[ReqId, ReqMeta] = {}
         self._recving_transfers = defaultdict[ReqId, list[TransferHandle]](list)
+        self._done_recving_without_xfer: set[ReqId] = set()
         # Track the expiration time of requests that are waiting to be sent.
         self._reqs_to_send: dict[ReqId, float] = {}
         # Set of requests that have been part of a batch, regardless of status.
@@ -1221,10 +1281,12 @@ class NixlConnectorWorker:
         self.kv_topo: TpKVTopology | None = None
 
         self._tp_size: dict[EngineId, int] = {self.engine_id: self.world_size}
+        self._dcp_size: dict[EngineId, int] = {self.engine_id: self.dcp_size}
         self._block_size: dict[EngineId, int] = {self.engine_id: self.block_size}
         # With heterogeneous TP, P must wait for all assigned D TP workers to
         # finish reading before safely freeing the blocks.
         self.consumer_notification_counts_by_req = defaultdict[ReqId, int](int)
+        self.expected_consumer_notifications_by_req = defaultdict[ReqId, int](int)
         self.xfer_stats = NixlKVConnectorStats()
 
         self._physical_blocks_per_logical_kv_block = 1
@@ -1260,6 +1322,7 @@ class NixlConnectorWorker:
         port: int,
         remote_tp_size: int,
         expected_engine_id: str,
+        remote_dcp_size: int = 1,
     ) -> dict[int, str]:
         """Do a NIXL handshake with a remote instance."""
 
@@ -1281,21 +1344,23 @@ class NixlConnectorWorker:
         # local rank will read from. Note that With homogeneous TP,
         # this happens to be the same single rank_i.
         assert self.kv_topo is not None
-        p_remote_ranks = self.kv_topo.get_target_remote_ranks(remote_tp_size)
+        remote_tp_ranks_to_handshake = self.kv_topo.get_overlapping_remote_tp_ranks(
+            remote_tp_size, remote_dcp_size
+        )
         remote_rank_to_agent_name = {}
         path = make_zmq_path("tcp", host, port)
 
         with zmq_ctx(zmq.REQ, path) as sock:
-            for remote_rank in p_remote_ranks:
+            for remote_tp_rank in remote_tp_ranks_to_handshake:
                 logger.debug(
                     "Querying metadata on path: %s at remote tp rank %s",
                     path,
-                    remote_rank,
+                    remote_tp_rank,
                 )
 
                 start_time = time.perf_counter()
                 # Send query for the request.
-                msg = msgspec.msgpack.encode((GET_META_MSG, remote_rank))
+                msg = msgspec.msgpack.encode((GET_META_MSG, remote_tp_rank))
                 # Set receive timeout to 5 seconds to avoid hanging on dead server
                 sock.setsockopt(zmq.RCVTIMEO, 5000)  # milliseconds
                 sock.send(msg)
@@ -1363,14 +1428,14 @@ class NixlConnectorWorker:
 
                 # Register Remote agent.
                 remote_agent_name = self.add_remote_agent(
-                    metadata, remote_rank, remote_tp_size
+                    metadata, remote_tp_rank, remote_tp_size
                 )
                 setup_agent_time = time.perf_counter()
                 logger.debug(
                     "NIXL handshake: add agent took: %s",
                     setup_agent_time - got_metadata_time,
                 )
-                remote_rank_to_agent_name[remote_rank] = remote_agent_name
+                remote_rank_to_agent_name[remote_tp_rank] = remote_agent_name
         return remote_rank_to_agent_name
 
     def initialize_host_xfer_buffer(self, kv_caches: dict[str, torch.Tensor]) -> None:
@@ -1479,6 +1544,220 @@ class NixlConnectorWorker:
             stacklevel=2,
         )
 
+    @staticmethod
+    def _flatten_block_group(block_ids: BlockIds | list[int]) -> list[int]:
+        if isinstance(block_ids, np.ndarray):
+            return cast(list[int], block_ids.tolist())
+        if isinstance(block_ids, tuple):
+            block_ids = list(block_ids)
+        if not block_ids:
+            return []
+        if isinstance(block_ids[0], (int, np.integer)):
+            return cast(list[int], list(block_ids))
+        return cast(list[list[int]], block_ids)[0]
+
+    def _local_logical_block_size(self) -> int:
+        return (
+            self.block_size * self._physical_blocks_per_logical_kv_block * self.dcp_size
+        )
+
+    @staticmethod
+    def _num_block_groups(block_ids: BlockIds | list[int]) -> int:
+        if isinstance(block_ids, np.ndarray):
+            return 1
+        if isinstance(block_ids, tuple):
+            block_ids = list(block_ids)
+        if not block_ids:
+            return 0
+        if isinstance(block_ids[0], (int, np.integer)):
+            return 1
+        return len(cast(list[list[int]], block_ids))
+
+    @staticmethod
+    def _compute_block_positions(
+        block_ids: BlockIds | list[int],
+        dcp_size: int,
+        dcp_rank: int,
+        position_offset: int = 0,
+    ) -> list[int]:
+        # With block-aligned DCP interleave, a request block at logical
+        # position `block_pos` is globally identified by the physical block
+        # position it maps to across the full DCP ring.
+        flat_block_ids = NixlConnectorWorker._flatten_block_group(block_ids)
+        pos_mapper = lambda block_pos: dcp_size * block_pos + dcp_rank + position_offset
+        return pos_mapper(np.arange(len(flat_block_ids))).tolist()
+
+    def _compute_remote_block_global_positions(
+        self,
+        meta: ReqMeta,
+        remote_rank: int,
+    ) -> tuple[list[int], int]:
+        assert meta.remote is not None and self.kv_topo is not None
+
+        remote_engine_id = meta.remote.engine_id
+        remote_dcp_size = self.kv_topo.dcp_size_from_engine_id(remote_engine_id)
+        remote_dcp_rank = self._get_remote_worker_dcp_rank(
+            remote_engine_id,
+            remote_rank,
+        )
+        remote_block_positions = self._compute_block_positions(
+            meta.remote.block_ids,
+            remote_dcp_size,
+            remote_dcp_rank,
+        )
+        total_num_blocks = len(remote_block_positions) * remote_dcp_size
+        return remote_block_positions, total_num_blocks
+
+    @staticmethod
+    def _make_notif_id(request_id: str, expected_consumers: int) -> bytes:
+        return f"{request_id}:{expected_consumers}".encode()
+
+    def _expected_consumers_per_remote_rank(
+        self,
+        remote_engine_id: str,
+        remote_rank: int,
+    ) -> int:
+        assert self.kv_topo is not None
+        expected = self.kv_topo.get_local_consumer_count_for_remote_tp_rank(
+            remote_engine_id,
+            remote_rank,
+        )
+        assert expected > 0, (
+            f"Expected at least one consumer for remote rank {remote_rank} "
+            f"on engine {remote_engine_id}."
+        )
+        return expected
+
+    def _get_remote_worker_dcp_rank(
+        self,
+        remote_engine_id: EngineId,
+        remote_tp_rank: int,
+    ) -> int:
+        assert self.kv_topo is not None
+
+        cached_remote_dcp_rank = self._remote_dcp_ranks[remote_engine_id].get(
+            remote_tp_rank
+        )
+        if cached_remote_dcp_rank is not None:
+            return cached_remote_dcp_rank
+
+        remote_dcp_size = self.kv_topo.dcp_size_from_engine_id(remote_engine_id)
+        return self.kv_topo.dcp_rank_for_remote_tp_rank(
+            remote_tp_rank,
+            remote_dcp_size,
+        )
+
+    def _build_remote_read_plan(
+        self,
+        req_id: str,
+        meta: ReqMeta,
+    ) -> RemoteReadPlan:
+        assert meta.remote is not None and self.kv_topo is not None
+
+        remote_engine_id = meta.remote.engine_id
+        remote_tp_ranks = self.kv_topo.get_overlapping_remote_tp_ranks_from_engine_id(
+            remote_engine_id
+        )
+        tp_ratio = self.kv_topo.tp_ratio_from_engine_id(remote_engine_id)
+        remote_dcp_size = self.kv_topo.dcp_size_from_engine_id(remote_engine_id)
+        duplicate_remote_tp_ranks_by_primary: dict[int, list[int]] = defaultdict(list)
+
+        if self.use_mla and tp_ratio < 0:
+            primary_remote_tp_rank_by_dcp_rank: dict[int, int] = {}
+            deduped_remote_tp_ranks: list[int] = []
+            for remote_tp_rank in remote_tp_ranks:
+                remote_dcp_rank = self._get_remote_worker_dcp_rank(
+                    remote_engine_id,
+                    remote_tp_rank,
+                )
+                primary_remote_tp_rank = primary_remote_tp_rank_by_dcp_rank.get(
+                    remote_dcp_rank
+                )
+                if primary_remote_tp_rank is None:
+                    primary_remote_tp_rank_by_dcp_rank[remote_dcp_rank] = remote_tp_rank
+                    deduped_remote_tp_ranks.append(remote_tp_rank)
+                else:
+                    duplicate_remote_tp_ranks_by_primary[primary_remote_tp_rank].append(
+                        remote_tp_rank
+                    )
+            remote_tp_ranks = deduped_remote_tp_ranks
+
+        return RemoteReadPlan(
+            remote_engine_id=remote_engine_id,
+            remote_tp_ranks=remote_tp_ranks,
+            duplicate_remote_tp_ranks_by_primary=dict(
+                duplicate_remote_tp_ranks_by_primary
+            ),
+            tp_ratio=tp_ratio,
+            remote_dcp_size=remote_dcp_size,
+        )
+
+    def _match_blocks_by_global_positions(
+        self,
+        meta: ReqMeta,
+        remote_rank: int,
+        req_id: str | None = None,
+    ) -> tuple[BlockIds, BlockIds]:
+        assert meta.remote is not None and self.kv_topo is not None
+
+        remote_engine_id = meta.remote.engine_id
+        block_size_ratio = self.kv_topo.block_size_ratio_from_engine_id(
+            remote_engine_id
+        )
+        if (
+            block_size_ratio != 1
+            or self._num_block_groups(meta.local_block_ids) > 1
+            or self._num_block_groups(meta.remote.block_ids) > 1
+        ):
+            return meta.local_block_ids, meta.remote.block_ids
+
+        local_block_ids = self._flatten_block_group(meta.local_block_ids)
+        remote_block_ids = self._flatten_block_group(meta.remote.block_ids)
+        remote_global_positions, _ = self._compute_remote_block_global_positions(
+            meta,
+            remote_rank,
+        )
+        local_prefix_blocks = (
+            meta.local_num_computed_tokens // self._local_logical_block_size()
+        )
+        local_position_offset = local_prefix_blocks * self.dcp_size
+        local_global_positions = self._compute_block_positions(
+            local_block_ids,
+            self.dcp_size,
+            self.dcp_rank,
+            position_offset=local_position_offset,
+        )
+
+        local_blocks_by_position = {
+            global_pos: block_id
+            for global_pos, block_id in zip(
+                local_global_positions,
+                local_block_ids,
+            )
+        }
+        remote_blocks_by_position = {
+            global_pos: block_id
+            for global_pos, block_id in zip(
+                remote_global_positions,
+                remote_block_ids,
+            )
+        }
+        matched_positions = sorted(
+            set(local_blocks_by_position) & set(remote_blocks_by_position)
+        )
+        matched_local_block_ids = [
+            local_blocks_by_position[pos] for pos in matched_positions
+        ]
+        matched_remote_block_ids = [
+            remote_blocks_by_position[pos] for pos in matched_positions
+        ]
+        if not matched_local_block_ids:
+            return (), ()
+        return (
+            (matched_local_block_ids,),
+            (matched_remote_block_ids,),
+        )
+
     def _background_nixl_handshake(
         self, req_id: str, remote_engine_id: EngineId, meta: ReqMeta
     ):
@@ -1492,6 +1771,7 @@ class NixlConnectorWorker:
                 meta.remote.port,
                 meta.tp_size,
                 remote_engine_id,
+                meta.dcp_size,
             )
             self._handshake_futures[remote_engine_id] = fut
 
@@ -1549,6 +1829,7 @@ class NixlConnectorWorker:
             tp_rank=self.tp_rank,
             engine_id=self.engine_id,
             remote_tp_size=self._tp_size,  # shared state
+            remote_dcp_size=self._dcp_size,  # shared state
             remote_block_size=self._block_size,  # shared state
             is_mla=self.use_mla,
             total_num_kv_heads=self.model_config.get_total_num_kv_heads(),
@@ -1558,6 +1839,7 @@ class NixlConnectorWorker:
             if not self._has_mamba
             else None,
             is_mamba=self._has_mamba,
+            dcp_rank=self.dcp_rank,
         )
         self.compat_hash = compute_nixl_compatibility_hash(
             self.vllm_config, self.backend_name, self.kv_topo.cross_layers_blocks
@@ -1745,6 +2027,8 @@ class NixlConnectorWorker:
             else self.host_buffer_kv_cache_layout,
             block_size=self.block_size,
             ssm_sizes=self._mamba_ssm_size,
+            dcp_size=self.dcp_size,
+            dcp_rank=self.dcp_rank,
         )
         # Wrap metadata in payload with hash for defensive decoding
         assert self.compat_hash is not None
@@ -1894,8 +2178,11 @@ class NixlConnectorWorker:
         ### Register remote agent metadata
         if engine_id not in self._tp_size:
             self._tp_size[engine_id] = remote_tp_size
+        if engine_id not in self._dcp_size:
+            self._dcp_size[engine_id] = nixl_agent_meta.dcp_size
         if engine_id not in self._block_size:
             self._block_size[engine_id] = nixl_agent_meta.block_size
+        self._remote_dcp_ranks[engine_id][remote_tp_rank] = nixl_agent_meta.dcp_rank
 
         remote_agent_name = self.nixl_wrapper.add_remote_agent(
             nixl_agent_meta.agent_metadata
@@ -2076,7 +2363,14 @@ class NixlConnectorWorker:
         remote_engine_id = nixl_agent_meta.engine_id
 
         assert self._tp_size[remote_engine_id] == remote_tp_size
+        assert self._dcp_size[remote_engine_id] == nixl_agent_meta.dcp_size
         assert self.kv_topo is not None
+
+        if self.dcp_size > 1 or nixl_agent_meta.dcp_size > 1:
+            assert nixl_agent_meta.block_size == self.block_size, (
+                "NIXL DCP requires matching local/remote block_size, got "
+                f"local={self.block_size} and remote={nixl_agent_meta.block_size}."
+            )
 
         tp_ratio = self.kv_topo.tp_ratio_from_engine_id(remote_engine_id)
         block_size_ratio = self.kv_topo.block_size_ratio_from_engine_id(
@@ -2276,6 +2570,9 @@ class NixlConnectorWorker:
         done_sending = self._get_new_notifs()
         done_recving = self._pop_done_transfers(self._recving_transfers)
 
+        done_recving.update(self._done_recving_without_xfer)
+        self._done_recving_without_xfer.clear()
+
         # add requests that skipped transfer to done_recving
         done_recving.update(self._failed_recv_reqs)
         self._failed_recv_reqs.clear()
@@ -2323,6 +2620,7 @@ class NixlConnectorWorker:
             if now < expires:
                 break
             count = self.consumer_notification_counts_by_req.pop(req_id, 0)
+            self.expected_consumer_notifications_by_req.pop(req_id, None)
             self.xfer_stats.record_kv_expired_req()
             logger.warning(
                 "Releasing expired KV blocks for request %s which were "
@@ -2347,7 +2645,7 @@ class NixlConnectorWorker:
         notified_req_ids: set[str] = set()
         for notifs in self.nixl_wrapper.get_new_notifs().values():
             for notif in notifs:
-                req_id, tp_size = notif.decode("utf-8").rsplit(":", 1)
+                req_id, expected_consumers = notif.decode("utf-8").rsplit(":", 1)
                 if (
                     req_id not in self._reqs_to_send
                     and req_id not in self._reqs_to_process
@@ -2360,14 +2658,12 @@ class NixlConnectorWorker:
                     )
                     continue
 
-                # NOTE: `tp_ratio` is the opposite when swapping local<>remote
-                n_consumers = int(tp_size)
-                tp_ratio = self.kv_topo.tp_ratio(n_consumers)
-
-                # Number of reads *per producer* to wait for.
-                # When remote D TP > local P TP we expect `tp_ratio` reads.
-                consumers_per_producer = (
-                    -tp_ratio if n_consumers > self.world_size else 1
+                consumers_per_producer = max(
+                    self.expected_consumer_notifications_by_req[req_id],
+                    int(expected_consumers),
+                )
+                self.expected_consumer_notifications_by_req[req_id] = (
+                    consumers_per_producer
                 )
 
                 self.consumer_notification_counts_by_req[req_id] += 1
@@ -2378,6 +2674,7 @@ class NixlConnectorWorker:
                 ):
                     notified_req_ids.add(req_id)
                     del self.consumer_notification_counts_by_req[req_id]
+                    del self.expected_consumer_notifications_by_req[req_id]
                     self._reqs_to_process.remove(req_id)
                     self._reqs_to_send.pop(req_id, None)
         return notified_req_ids
@@ -2505,32 +2802,40 @@ class NixlConnectorWorker:
 
     def _read_blocks_for_req(self, req_id: str, meta: ReqMeta):
         assert meta.remote is not None and self.kv_topo is not None
-        remote_ranks = self.kv_topo.get_target_remote_ranks_from_engine_id(
-            meta.remote.engine_id
-        )
-        tp_ratio = self.kv_topo.tp_ratio_from_engine_id(meta.remote.engine_id)
-        # D may have to perform multiple reads from different remote ranks.
-        for i, remote_rank in enumerate(remote_ranks):
-            if self.use_mla and tp_ratio < 0 and i > 0:
-                # MLA opt: when P TP > D TP, only a single read is executed for
-                # the first remote rank (cache is duplicated)..
-                break
+        read_plan = self._build_remote_read_plan(req_id, meta)
+        remote_engine_id = read_plan.remote_engine_id
 
-            remote_block_size = self.kv_topo.remote_block_size[meta.remote.engine_id]
+        # D may have to perform multiple reads from different remote ranks.
+        launched_read = False
+        for i, remote_tp_rank in enumerate(read_plan.remote_tp_ranks):
+            local_block_ids, remote_block_ids = self._match_blocks_by_global_positions(
+                meta,
+                remote_tp_rank,
+                req_id=req_id,
+            )
+            if local_block_ids:
+                launched_read = True
+            local_physical_block_ids = self._logical_to_kernel_block_ids(
+                local_block_ids
+            )
+
+            remote_block_size = self.kv_topo.remote_block_size[remote_engine_id]
             logger.debug(
                 "Remote agent %s available, calling _read_blocks"
                 " on remote rank %s with remote block size %s for req %s",
-                meta.remote.engine_id,
-                remote_rank,
+                remote_engine_id,
+                remote_tp_rank,
                 remote_block_size,
                 req_id,
             )
             # Get side handles.
-            if tp_ratio < 0 and not self.use_mla:
+            if read_plan.tp_ratio < 0 and not self.use_mla:
                 assert remote_block_size == self.block_size
                 # Remote tp_size > local tp_size: we must perform multiple
                 # reads. Get the memory chunk onto which we will write to.
-                local_xfer_side_handle = self.src_xfer_handles_by_tp_ratio[tp_ratio][i]
+                local_xfer_side_handle = self.src_xfer_handles_by_tp_ratio[
+                    read_plan.tp_ratio
+                ][i]
             else:
                 # Single read from remote, we write to the whole memory region.
                 # Also handle remote block size different from local block size.
@@ -2539,28 +2844,43 @@ class NixlConnectorWorker:
                 ]
 
             # Destination handle: remote_engine_id -> remote_rank -> handle.
-            remote_xfer_side_handle = self.dst_xfer_side_handles[meta.remote.engine_id][
-                remote_rank
+            remote_xfer_side_handle = self.dst_xfer_side_handles[remote_engine_id][
+                remote_tp_rank
             ]
             self._read_blocks(
                 request_id=req_id,
-                dst_engine_id=meta.remote.engine_id,
+                dst_engine_id=remote_engine_id,
                 remote_request_id=meta.remote.request_id,
-                local_block_ids=meta.local_physical_block_ids,
-                remote_block_ids=meta.remote.block_ids,
-                remote_rank=remote_rank,
+                local_block_ids=local_physical_block_ids,
+                remote_block_ids=remote_block_ids,
+                remote_rank=remote_tp_rank,
                 local_xfer_side_handle=local_xfer_side_handle,
                 remote_xfer_side_handle=remote_xfer_side_handle,
             )
 
-            if self.use_mla and tp_ratio < 0:
-                # ..but we still need to notify the other remote ranks that we
-                # have the blocks we need so they can update the request state.
-                notif_id = f"{req_id}:{self.world_size}".encode()
-                remote_agents = self._remote_agents[meta.remote.engine_id]
-                for rank_to_notify, agent in remote_agents.items():
-                    if rank_to_notify != remote_rank:
-                        self.nixl_wrapper.send_notif(agent, notif_msg=notif_id)
+            if self.use_mla and read_plan.tp_ratio < 0:
+                # Notify TP-duplicate remote ranks that share the same DCP shard.
+                remote_agents = self._remote_agents[remote_engine_id]
+                for (
+                    duplicate_remote_tp_rank
+                ) in read_plan.duplicate_remote_tp_ranks_by_primary.get(
+                    remote_tp_rank,
+                    [],
+                ):
+                    notif_id = self._make_notif_id(
+                        meta.remote.request_id,
+                        self._expected_consumers_per_remote_rank(
+                            remote_engine_id,
+                            duplicate_remote_tp_rank,
+                        ),
+                    )
+                    self.nixl_wrapper.send_notif(
+                        remote_agents[duplicate_remote_tp_rank],
+                        notif_msg=notif_id,
+                    )
+
+        if not launched_read and req_id not in self._failed_recv_reqs:
+            self._done_recving_without_xfer.add(req_id)
 
     def _read_blocks(
         self,
@@ -2613,9 +2933,16 @@ class NixlConnectorWorker:
         # NOTE(rob): according to nvidia the staging blocks are used to
         # saturate IB with heterogeneous TP sizes.
 
-        # Number of D TP workers that will read from dst P. Propagate info
-        # on notification so that dst worker can wait before freeing blocks.
-        notif_id = f"{remote_request_id}:{self.world_size}".encode()
+        # Propagate the exact number of consumer workers that will notify this
+        # producer rank so the sender can free blocks only after every
+        # overlapping read on this rank is done.
+        expected_consumers = self._expected_consumers_per_remote_rank(
+            dst_engine_id, remote_rank
+        )
+        notif_id = self._make_notif_id(
+            remote_request_id,
+            expected_consumers,
+        )
 
         # Full prefix cache hit: do not need to read remote blocks,
         # just notify P worker that we have the blocks we need.
