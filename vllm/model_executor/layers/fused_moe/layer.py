@@ -39,8 +39,17 @@ from vllm.model_executor.layers.fused_moe.rocm_aiter_fused_moe import (
 from vllm.model_executor.layers.fused_moe.router.router_factory import (
     create_fused_moe_router,
 )
-from vllm.model_executor.layers.fused_moe.runner.default_moe_runner import (
-    DefaultMoERunner,
+from vllm.model_executor.layers.fused_moe.runner.moe_runner import (
+    MoERunner,
+)
+from vllm.model_executor.layers.fused_moe.runner.moe_runner_factory import (
+    create_moe_runner,
+)
+from vllm.model_executor.layers.fused_moe.runner.shared_experts import (
+    SharedExperts,
+)
+from vllm.model_executor.layers.fused_moe.runner.shared_experts import (
+    SharedExperts,
 )
 from vllm.model_executor.layers.fused_moe.unquantized_fused_moe_method import (
     UnquantizedFusedMoEMethod,
@@ -275,8 +284,6 @@ class FusedMoE(CustomOp):
     ):
         super().__init__()
 
-        self._gate = gate
-        self._shared_experts = shared_experts
         self._routed_input_transform = routed_input_transform
 
         if params_dtype is None:
@@ -486,7 +493,7 @@ class FusedMoE(CustomOp):
             device=vllm_config.device_config.device,
             routing_method=self.routing_method_type,
             # TODO: in_dtype == out_dtype?
-            disable_inplace=disable_inplace() or self._shared_experts is not None,
+            disable_inplace=disable_inplace() or shared_experts is not None,
         )
         if self.moe_config.use_mori_kernels:
             assert self.rocm_aiter_fmoe_enabled, (
@@ -564,33 +571,68 @@ class FusedMoE(CustomOp):
             moe_quant_params["intermediate_size_full"] = intermediate_size
 
         self.quant_method.create_weights(layer=self, **moe_quant_params)
+
+        # TODO(bnell): Why is this needed? Can probably be removed.
         self.base_quant_method = self.quant_method
 
-        # Disable shared expert overlap if:
-        #   - we are using eplb with non-default backend, because of correctness issues
-        #   - we are using flashinfer with DP, since there nothing to gain
-        #   - we are using marlin kernels
-        backend = self.moe_parallel_config.all2all_backend
-        self.use_overlapped = (
-            not (
-                (self.enable_eplb and backend != "allgather_reducescatter")
-                or self.moe_parallel_config.use_fi_nvl_two_sided_kernels
-            )
-            and self._shared_experts is not None
-        )
-
+        # Note: for now, the layer must keep _gate and _shared_experts.
+        # This is because a number of locations swap out the quant_method
+        # which requires re-initializing the SharedExperts and DefaultMoERunner.
+        # Once we've figured out alternatives to swapping out the quant_method,
+        # we can move ownership of _gate and _shared_experts into the runner.
+        self._gate = gate
+        self._shared_experts = shared_experts
+        self.shared_experts: SharedExperts | None = None
         self.runner = self._init_runner()
 
-    def _init_runner(self):
+    def _init_shared_experts(self):  # -> SharedExperts | None:
+        if self._shared_experts is None:
+            return
+
+        # Note: If the SharedExperts already exist, we reinitialize
+        # them in place. This is because the MK might be holding a
+        # reference to the same SharedExperts object. If we create a
+        # new instance, the MK will still be holding onto the old one,
+        # including the old quant_method. This is a workaround for
+        # UnquantizedFusedMoEMethod's handling of MK initialization
+        # which should be fixed by #36732.
+        if self.shared_experts is not None:
+            self.shared_experts.__init__(  # type: ignore
+                self._shared_experts,
+                moe_config=self.moe_config,
+                # Note: For now we must pass quant_method along to SharedExperts so it
+                # can property determine where the shared experts are supposed to be
+                # called, i.e. by a MK or by the MoERunner.
+                # Once the MK can be created upfront, we can just pass in the proper
+                # flags derived from the quant_method's MK.
+                reduce_results=self.reduce_results,
+                quant_method=self.quant_method,
+            )
+            return
+
+        self.shared_experts = SharedExperts(
+            self._shared_experts,
+            moe_config=self.moe_config,
+            # Note: For now we must pass quant_method along to SharedExperts so it
+            # can property determine where the shared experts are supposed to be
+            # called, i.e. by a MK or by the MoERunner.
+            # Once the MK can be created upfront, we can just pass in the proper
+            # flags derived from the quant_method's MK.
+            reduce_results=self.reduce_results,
+            quant_method=self.quant_method,
+        )
+
+    def _init_runner(self) -> MoERunner:
         # Storing the runner in the FusedMoE is an intermediate state, eventually
         # the runner will own the FusedMoE layer and provide the execution interface
         # for MoE ops.
-        return DefaultMoERunner(
+        self._init_shared_experts()
+        return create_moe_runner(
             layer=self,
             moe_config=self.moe_config,
             router=self.router,
             routed_input_transform=self._routed_input_transform,
-            gate=self.gate,
+            gate=self._gate,
             shared_experts=self.shared_experts,
             quant_method=self.quant_method,
             reduce_results=self.reduce_results,
@@ -639,19 +681,11 @@ class FusedMoE(CustomOp):
             )
 
     @property
-    def shared_experts(self) -> torch.nn.Module | None:
-        return self._shared_experts if self.use_overlapped else None
-
-    @property
     def layer_id(self):
         # Delayed import to avoid circular dependency
         from vllm.model_executor.models.utils import extract_layer_index
 
         return extract_layer_index(self.layer_name)
-
-    @property
-    def gate(self) -> torch.nn.Module | None:
-        return self._gate if self.use_overlapped else None
 
     @property
     def tp_size(self):
@@ -676,7 +710,7 @@ class FusedMoE(CustomOp):
     @property
     def is_internal_router(self) -> bool:
         # By default, router/gate is called before FusedMoE forward pass
-        return self.gate is not None
+        return self.runner.is_internal_router()
 
     def _maybe_init_expert_routing_tables(
         self,
@@ -1399,7 +1433,12 @@ class FusedMoE(CustomOp):
         assert all(
             weight.is_contiguous()
             for name, weight in weights
-            if not (name.startswith("_shared_experts.") or name.startswith("_gate."))
+            if not (
+                name.startswith("_shared_experts.")
+                or name.startswith("_gate.")
+                or name.startswith("_routed_input_transform.")
+                or name.startswith("_routed_output_transform.")
+            )
             and name not in NON_EXPERT_WEIGHTS
         )
 
@@ -1409,8 +1448,11 @@ class FusedMoE(CustomOp):
             if name not in NON_EXPERT_WEIGHTS
             and weight.shape != torch.Size([])
             and not name.startswith("_shared_experts.")
-            # exclude parameters from non-expert submodules (e.g. gate/shared)
+            # exclude parameters from non-expert submodules,
+            # e.g. gate/shared/transforms.
             and not name.startswith("_gate.")
+            and not name.startswith("_routed_input_transform.")
+            and not name.startswith("_routed_output_transform.")
         ]
 
     def set_eplb_state(
