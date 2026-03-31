@@ -19,6 +19,7 @@ from torch.distributed import (
     get_global_rank,
 )
 
+from vllm.distributed.eplb.eplb_utils import CpuGpuEvent
 from vllm.distributed.parallel_state import get_ep_group
 from vllm.distributed.stateless_coordinator import StatelessGroupCoordinator
 from vllm.logger import init_logger
@@ -42,6 +43,33 @@ class RecvMetadata:
 
 # Type alias for the result of move_to_buffer or transfer_layer
 MoveToBufferResult = tuple[np.ndarray, np.ndarray, RecvMetadata]
+
+
+@dataclass
+class AsyncEplbLayerResult:
+    """
+    The result of one completed async EPLB layer transfer.
+    """
+
+    layer_idx: int
+    """Index of the MoE layer that was transferred."""
+    new_physical_to_logical_map: torch.Tensor
+    """
+    New physical→logical mapping for all layers, on CPU.
+    Shape: (num_moe_layers, num_physical_experts)
+    """
+    is_unchanged: np.ndarray
+    """Per-physical-expert flag: weight was not moved during transfer."""
+    is_received_locally: np.ndarray
+    """Per-physical-expert flag: weight was received on this rank."""
+    recv_metadata: RecvMetadata
+    """Metadata describing what was received during transfer_layer."""
+    consumed_event: CpuGpuEvent
+    """
+    Created by the async worker before publishing this result. The main thread
+    calls consumed_event.record() after move_from_buffer() completes, which
+    unblocks the async worker's consumed_event.wait() call.
+    """
 
 
 def get_ep_ranks_with_experts_batch(
