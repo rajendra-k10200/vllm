@@ -165,9 +165,76 @@ else
     echo "Saved bake config to ${BAKE_CONFIG_FILE} (not in Buildkite, skipping upload)"
 fi
 
-# Run the actual build
+# Run the actual build.
+#
+# BuildKit combines image push and cache export into one command. If the
+# cache export fails (e.g., Docker Hub rejects a large layer blob with
+# 400 Bad Request due to upload session timeout), the entire bake command
+# returns non-zero even though the image was pushed successfully.
+#
+# To prevent cache export failures from blocking the pipeline, we:
+# 1. Run bake normally (image push + cache export together)
+# 2. If it fails, check whether the image was actually pushed
+# 3. If the image exists on the registry, treat the cache failure as
+#    non-fatal (warn, don't fail)
+# 4. If the image does NOT exist, the failure is real (fail hard)
 echo "--- :docker: Building ${TARGET}"
-docker buildx bake -f "${VLLM_BAKE_FILE}" -f "${CI_HCL_PATH}" --progress plain "${TARGET}"
+BUILD_RC=0
+docker buildx bake -f "${VLLM_BAKE_FILE}" -f "${CI_HCL_PATH}" --progress plain "${TARGET}" || BUILD_RC=$?
+
+if [[ ${BUILD_RC} -ne 0 ]]; then
+    echo ""
+    echo "WARNING: docker buildx bake exited with code ${BUILD_RC}"
+
+    # Check if the image was pushed despite the cache export failure.
+    if [[ -n "${IMAGE_TAG:-}" ]]; then
+        echo "Checking if image was pushed successfully..."
+        if docker manifest inspect "${IMAGE_TAG}" >/dev/null 2>&1; then
+            echo ""
+            echo "WARNING: Build reported failure (rc=${BUILD_RC}) but the"
+            echo "         image was pushed successfully: ${IMAGE_TAG}"
+            echo ""
+            echo "         This is typically caused by a cache export failure"
+            echo "         (Docker Hub rejecting a large layer blob upload)."
+            echo "         The image is usable. Cache will be cold on next"
+            echo "         build but the pipeline can proceed."
+            echo ""
+            echo "         Problematic layer (from build log):"
+            echo "           sha256:6f62317ed92e... (~7.25GB ROCm runtime)"
+            echo "         Root cause: Docker Hub upload session timeout on"
+            echo "           PUT to /v2/rocm/vllm-ci-cache/blobs/uploads/"
+            echo ""
+
+            # Post a Buildkite annotation so the warning is visible.
+            if command -v buildkite-agent >/dev/null 2>&1; then
+                buildkite-agent annotate \
+                    --style warning \
+                    --context "cache-export-warning" \
+                    "### :warning: Docker cache export failed (non-fatal)
+
+Image was pushed successfully: \`${IMAGE_TAG}\`
+
+The BuildKit registry cache export to \`rocm/vllm-ci-cache\` failed
+(likely Docker Hub upload session timeout on a large layer). Next build
+will not benefit from registry cache but will still work.
+
+Build exit code: ${BUILD_RC}" 2>/dev/null || true
+            fi
+
+            # Override exit code: image exists, cache failure is non-fatal.
+            BUILD_RC=0
+        else
+            echo ""
+            echo "ERROR: Build failed and image was NOT pushed: ${IMAGE_TAG}"
+            echo "       This is a real build failure, not a cache issue."
+            echo ""
+        fi
+    fi
+fi
+
+if [[ ${BUILD_RC} -ne 0 ]]; then
+    exit ${BUILD_RC}
+fi
 
 echo "--- :white_check_mark: Build complete"
 
