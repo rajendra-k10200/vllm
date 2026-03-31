@@ -54,6 +54,7 @@ if TYPE_CHECKING:
     VLLM_ZENTORCH_WEIGHT_PREPACK: bool = True
     VLLM_XLA_CACHE_PATH: str = os.path.join(VLLM_CACHE_ROOT, "xla_cache")
     VLLM_XLA_CHECK_RECOMPILATION: bool = False
+    VLLM_FUSED_MOE_USE_DIRECT_CALL: bool | None = None
     VLLM_USE_RAY_COMPILED_DAG_CHANNEL_TYPE: Literal["auto", "nccl", "shm"] = "auto"
     VLLM_USE_RAY_COMPILED_DAG_OVERLAP_COMM: bool = False
     VLLM_USE_RAY_WRAPPED_PP_COMM: bool = True
@@ -858,6 +859,15 @@ environment_variables: dict[str, Callable[[], Any]] = {
     ),
     # Enable SPMD mode for TPU backend.
     "VLLM_XLA_USE_SPMD": lambda: bool(int(os.getenv("VLLM_XLA_USE_SPMD", "0"))),
+    # Controls whether to bypass the opaque MoE custom op wrapper.
+    # This is only honored for non-DP-EP execution; DP+EP always uses
+    # the opaque custom op path.
+    # - unset: direct call for non-DP-EP, opaque custom op for DP+EP
+    # - 0: use the opaque custom op for non-DP-EP
+    # - 1: directly call the runner for non-DP-EP
+    "VLLM_FUSED_MOE_USE_DIRECT_CALL": lambda: maybe_convert_bool(
+        os.environ.get("VLLM_FUSED_MOE_USE_DIRECT_CALL", None)
+    ),
     # If set, the OpenAI API server will stay alive even after the underlying
     # AsyncLLMEngine errors and stops serving requests
     "VLLM_KEEP_ALIVE_ON_ENGINE_DEATH": lambda: bool(

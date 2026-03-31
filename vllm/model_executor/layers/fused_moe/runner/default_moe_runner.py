@@ -243,14 +243,14 @@ class DefaultMoERunner(MoERunner):
 
         # Needed for string -> FusedMoE layer lookup in custom ops.
         self.layer_name = layer.layer_name
+        self.fast_moe_cold_start = bool(
+            layer.vllm_config.compilation_config.fast_moe_cold_start
+        )
 
         self.moe_forward = self._select_forward(layer)
 
     def _select_forward(self, layer: torch.nn.Module) -> Callable:
-        if current_platform.is_tpu() or current_platform.is_cpu():
-            # TODO: Once the OOM issue for the TPU backend is resolved, we
-            # will switch to using the moe_forward custom op.
-            # Note: CPU doesn't require wrapped forward_impl.
+        if self._should_use_direct_call():
             return _moe_forward if self.shared_experts is None else _moe_forward_shared
 
         return (
@@ -258,6 +258,39 @@ class DefaultMoERunner(MoERunner):
             if self.shared_experts is None
             else torch.ops.vllm.moe_forward_shared
         )
+
+    def _should_use_direct_call(self) -> bool:
+        if current_platform.is_tpu() or current_platform.is_cpu():
+            # TODO: Once the OOM issue for the TPU backend is resolved, we
+            # will switch to using the moe_forward custom op.
+            # Note: CPU doesn't require wrapped forward_impl.
+            return True
+
+        if (
+            self.moe_config.moe_parallel_config.use_ep
+            and self.moe_config.moe_parallel_config.dp_size > 1
+        ):
+            # DP+EP still requires the opaque custom op path.
+            return False
+
+        # Keep layer names opaque to preserve cross-layer graph reuse under
+        # torch.compile. On older torch versions, fast_moe_cold_start relies on
+        # the same custom-op indirection to avoid baking layer-name strings into
+        # the graph.
+        requires_opaque_moe_forward = HAS_OPAQUE_TYPE or self.fast_moe_cold_start
+
+        if envs.VLLM_FUSED_MOE_USE_DIRECT_CALL is not None:
+            if envs.VLLM_FUSED_MOE_USE_DIRECT_CALL and requires_opaque_moe_forward:
+                logger.warning_once(
+                    "Ignoring VLLM_FUSED_MOE_USE_DIRECT_CALL=1 because "
+                    "torch.compile requires opaque MoE layer names in this "
+                    "configuration.",
+                    scope="local",
+                )
+                return False
+            return envs.VLLM_FUSED_MOE_USE_DIRECT_CALL
+
+        return not requires_opaque_moe_forward
 
     @property
     def use_dp_chunking(self) -> bool:
