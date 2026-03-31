@@ -1,0 +1,39 @@
+# Scheduled pipeline: build and push the ROCm CI base image (Tier 1).
+#
+# This image contains all slow, stable CI dependencies (RIXL+UCX, DeepEP+rocshmem,
+# torchcodec, RDMA libs, hf_transfer, pytest-shard, MIOPEN env vars) and is used
+# as the base for every per-PR test image build via CI_BASE_IMAGE in amd.yaml.
+#
+# Rebuild triggers (configure in Buildkite UI → Pipelines → Schedules):
+#   - Weekly cron (e.g. Sunday 00:00 UTC) on the main branch
+#   - Manual trigger when RIXL_BRANCH, DEEPEP_BRANCH, or ROCSHMEM_BRANCH changes
+#
+# Produces:
+#   rocm/vllm-dev:ci_base              <- stable tag, always points to most recent build
+#   rocm/vllm-dev:ci_base-YYYYMMDD    <- dated snapshot for rollback
+group: Hardware - AMD CI Base Build
+steps:
+  - label: "AMD: :docker: build ci_base image"
+    key: image-build-amd-ci-base
+    depends_on: []
+    device: amd_cpu
+    no_plugin: true
+    commands:
+    - export DATED_TAG="rocm/vllm-dev:ci_base-$(date +%Y%m%d)"
+    - export IMAGE_TAG="$DATED_TAG"
+    - export CI_BASE_IMAGE_TAG_DATED="$DATED_TAG"
+    - bash .buildkite/scripts/ci-bake.sh ci-base-rocm-ci
+    env:
+      DOCKER_BUILDKIT: "1"
+      VLLM_BAKE_FILE: "docker/docker-bake-rocm.hcl"
+      CI_HCL_URL: "https://raw.githubusercontent.com/vllm-project/ci-infra/main/docker/ci-rocm.hcl"
+      CI_BASE_IMAGE_TAG: "rocm/vllm-dev:ci_base"
+      DOCKERHUB_CACHE_TO: "rocm/vllm-ci-cache:rocm-latest"
+    retry:
+      automatic:
+        - exit_status: -1  # Agent was lost
+          limit: 1
+        - exit_status: -10  # Agent was lost
+          limit: 1
+        - exit_status: 1  # Machine occasionally fail
+          limit: 1

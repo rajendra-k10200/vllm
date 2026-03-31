@@ -1205,8 +1205,10 @@ if(VLLM_GPU_LANG STREQUAL "HIP")
     WITH_SOABI)
 endif()
 
-# For CUDA and HIP builds also build the triton_kernels external package.
-if(VLLM_GPU_LANG STREQUAL "CUDA" OR VLLM_GPU_LANG STREQUAL "HIP")
+# Fetch and vendor triton_kernels (Python-only, no compilation).
+# Skipped for HIP/ROCm - the git clone of the full triton repo is expensive
+# and triton_kernels is optional at runtime (graceful fallback in import_utils).
+if(VLLM_GPU_LANG STREQUAL "CUDA")
     include(cmake/external_projects/triton_kernels.cmake)
 endif()
 
