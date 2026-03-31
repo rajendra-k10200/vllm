@@ -25,7 +25,7 @@ from vllm.v1.worker.gpu.cudagraph_utils import (
 from vllm.v1.worker.gpu.dp_utils import sync_cudagraph_and_dp_padding
 from vllm.v1.worker.gpu.input_batch import InputBatch, InputBuffers
 from vllm.v1.worker.gpu.model_states.interface import ModelState
-from vllm.v1.worker.gpu.sample.gumbel import gumbel_sample
+from vllm.v1.worker.gpu.sample.gumbel import gumbel_flash_sample
 from vllm.v1.worker.gpu.spec_decode.eagle.cudagraph import EagleCudaGraphManager
 from vllm.v1.worker.gpu.spec_decode.eagle.utils import load_eagle_model
 
@@ -209,14 +209,15 @@ class EagleSpeculator:
                 num_tokens_across_dp,
                 cudagraph_runtime_mode,
             )
-            last_hidden_states = last_hidden_states[:num_reqs]
+            sample_hidden_states = last_hidden_states[:num_reqs]
             hidden_states = hidden_states[:num_reqs]
-            logits = self.model.compute_logits(last_hidden_states)
 
+            # Sample the draft tokens.
             # NOTE(woosuk): We must add 1 to the positions to match the Gumbel noise
             # used for draft and target sampling.
-            draft_tokens = gumbel_sample(
-                logits,
+            draft_tokens = gumbel_flash_sample(
+                sample_hidden_states,
+                self.model.lm_head,
                 idx_mapping,
                 self.temperature,
                 self.seeds,
@@ -379,7 +380,6 @@ class EagleSpeculator:
             mm_inputs=mm_inputs,
         )
         sample_hidden_states = last_hidden_states[last_token_indices]
-        logits = self.model.compute_logits(sample_hidden_states)
 
         num_reqs = input_batch.num_reqs
         # NOTE(woosuk): For draft sampling, we only consider the temperature
@@ -395,10 +395,13 @@ class EagleSpeculator:
         # Gather the values and copy them to the pre-allocated buffers.
         pos = self.input_buffers.positions[:num_reqs]
         torch.gather(input_batch.positions, 0, last_token_indices, out=pos)
+
+        # Sample the draft tokens.
         # NOTE(woosuk): We must add 1 to the positions to match the Gumbel noise
         # used for draft and target sampling.
-        draft_tokens = gumbel_sample(
-            logits,
+        draft_tokens = gumbel_flash_sample(
+            sample_hidden_states,
+            self.model.lm_head,
             idx_mapping,
             self.temperature,
             self.seeds,

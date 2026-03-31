@@ -2,6 +2,11 @@
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 import torch
 
+from vllm.distributed import (
+    get_tensor_model_parallel_world_size,
+    tensor_model_parallel_all_gather,
+)
+from vllm.model_executor.layers.vocab_parallel_embedding import VocabParallelEmbedding
 from vllm.triton_utils import tl, triton
 
 
@@ -65,6 +70,83 @@ def tl_rand64(seed, offset, includes_zero: tl.constexpr):
 
 
 @triton.jit
+def tl_rand32(seed, offset, includes_zero: tl.constexpr):
+    u = tl.rand(seed, offset)
+    if not includes_zero:
+        u = tl.maximum(u, 1.1754943508222875e-38)  # float32 tiny
+    return u
+
+
+@triton.jit
+def _gumbel_block_argmax(
+    logits,
+    token_block,
+    token_mask,
+    vocab_block,
+    vocab_mask,
+    expanded_idx_mapping_ptr,
+    temp_ptr,
+    seeds_ptr,
+    pos_ptr,
+    processed_logits_ptr,
+    processed_logits_stride,
+    APPLY_TEMPERATURE: tl.constexpr,
+    USE_FP64_NOISE: tl.constexpr,
+):
+    req_state_idxs = tl.load(
+        expanded_idx_mapping_ptr + token_block, mask=token_mask, other=0
+    )
+    temps = tl.load(temp_ptr + req_state_idxs, mask=token_mask, other=1.0).to(
+        tl.float32
+    )
+    is_greedy = temps == 0.0
+
+    if APPLY_TEMPERATURE:
+        # Apply temperature.
+        # NOTE(woosuk): Match the behavior of _temperature_kernel.
+        # E.g., if the kernel uses tl.div_rn, we should use tl.div_rn here too.
+        temps = tl.where(is_greedy, 1.0, temps)
+        logits = logits / temps[:, None]
+
+    if processed_logits_ptr is not None:
+        # Store the temperature-applied logits.
+        tl.store(
+            processed_logits_ptr
+            + req_state_idxs[:, None] * processed_logits_stride
+            + vocab_block[None, :],
+            logits,
+            mask=token_mask[:, None] & vocab_mask[None, :],
+        )
+
+    # Calculate the seed for gumbel noise.
+    seeds = tl.load(seeds_ptr + req_state_idxs, mask=token_mask, other=0)
+    positions = tl.load(pos_ptr + token_block, mask=token_mask, other=0)
+    gumbel_seed = tl.randint(seeds, positions)
+
+    if USE_FP64_NOISE:
+        logits = logits.to(tl.float64)
+        # tl.rand returns fp32, so build a true fp64 uniform from 64 random
+        # bits before applying the double-log transform.
+        u = tl_rand64(gumbel_seed[:, None], vocab_block[None, :], includes_zero=False)
+    else:
+        u = tl_rand32(gumbel_seed[:, None], vocab_block[None, :], includes_zero=False)
+
+    gumbel_noise = -tl.log(-tl.log(u))
+    # Zero out noise for greedy rows so that argmax sees raw logits.
+    gumbel_noise = tl.where(is_greedy[:, None], 0.0, gumbel_noise)
+
+    # Apply gumbel noise.
+    logits = tl.where(
+        token_mask[:, None] & vocab_mask[None, :],
+        logits + gumbel_noise,
+        float("-inf"),
+    )
+
+    values, idxs = tl.max(logits, axis=1, return_indices=True)
+    return values, idxs
+
+
+@triton.jit
 def _gumbel_sample_kernel(
     local_argmax_ptr,
     local_argmax_stride,
@@ -81,54 +163,129 @@ def _gumbel_sample_kernel(
     vocab_size,
     BLOCK_SIZE: tl.constexpr,
     APPLY_TEMPERATURE: tl.constexpr,
+    USE_FP64_NOISE: tl.constexpr,
 ):
     token_idx = tl.program_id(0)
-    req_state_idx = tl.load(expanded_idx_mapping_ptr + token_idx)
+    token_block = token_idx + tl.arange(0, 1)
+    token_mask = token_block >= 0  # always True
 
     block_idx = tl.program_id(1)
-    block = block_idx * BLOCK_SIZE + tl.arange(0, BLOCK_SIZE)
-    mask = block < vocab_size
+    vocab_block = block_idx * BLOCK_SIZE + tl.arange(0, BLOCK_SIZE)
+    vocab_mask = vocab_block < vocab_size
+
     logits = tl.load(
-        logits_ptr + token_idx * logits_stride + block,
-        mask=mask,
+        logits_ptr + token_block[:, None] * logits_stride + vocab_block[None, :],
+        mask=vocab_mask[None, :],
         other=float("-inf"),
     )
     logits = logits.to(tl.float32)
 
-    temp = tl.load(temp_ptr + req_state_idx).to(tl.float32)
-    if temp != 0.0 and APPLY_TEMPERATURE:
-        # Apply temperature.
-        # NOTE(woosuk): Match the behavior of _temperature_kernel.
-        # E.g., if the kernel uses tl.div_rn, we should use tl.div_rn here too.
-        logits = logits / temp
-
-    # Store the temperature-applied logits.
-    if processed_logits_ptr is not None:
-        tl.store(
-            processed_logits_ptr + req_state_idx * processed_logits_stride + block,
-            logits,
-            mask=mask,
-        )
-
-    logits = logits.to(tl.float64)
-    if temp != 0.0:
-        # Calculate the seed for gumbel noise.
-        seed = tl.load(seeds_ptr + req_state_idx)
-        pos = tl.load(pos_ptr + token_idx)
-        gumbel_seed = tl.randint(seed, pos)
-
-        # tl.rand returns fp32, so build a true fp64 uniform from 64 random
-        # bits before applying the double-log transform.
-        u = tl_rand64(gumbel_seed, block, includes_zero=False)
-        gumbel_noise = -tl.log(-tl.log(u))
-
-        # Apply gumbel noise.
-        logits = tl.where(mask, logits + gumbel_noise, float("-inf"))
-
-    value, idx = tl.max(logits, axis=0, return_indices=True)
+    value, idx = _gumbel_block_argmax(
+        logits,
+        token_block,
+        token_mask,
+        vocab_block,
+        vocab_mask,
+        expanded_idx_mapping_ptr,
+        temp_ptr,
+        seeds_ptr,
+        pos_ptr,
+        processed_logits_ptr,
+        processed_logits_stride,
+        APPLY_TEMPERATURE=APPLY_TEMPERATURE,
+        USE_FP64_NOISE=USE_FP64_NOISE,
+    )
     token_id = block_idx * BLOCK_SIZE + idx
-    tl.store(local_argmax_ptr + token_idx * local_argmax_stride + block_idx, token_id)
-    tl.store(local_max_ptr + token_idx * local_max_stride + block_idx, value)
+    tl.store(
+        local_argmax_ptr + token_block * local_argmax_stride + block_idx,
+        token_id,
+    )
+    tl.store(
+        local_max_ptr + token_block * local_max_stride + block_idx,
+        value,
+    )
+
+
+@triton.jit
+def _gumbel_flash_sample_kernel(
+    local_argmax_ptr,
+    local_argmax_stride,
+    local_max_ptr,
+    local_max_stride,
+    processed_logits_ptr,
+    processed_logits_stride,
+    hidden_states_ptr,
+    hidden_states_stride,
+    lm_head_weights_ptr,
+    lm_head_weights_stride,
+    expanded_idx_mapping_ptr,
+    seeds_ptr,
+    pos_ptr,
+    temp_ptr,
+    num_tokens,
+    hidden_dim,
+    vocab_size,
+    vocab_start,
+    BLOCK_SIZE_M: tl.constexpr,
+    BLOCK_SIZE_K: tl.constexpr,
+    BLOCK_SIZE_N: tl.constexpr,
+    APPLY_TEMPERATURE: tl.constexpr,
+    USE_FP64_NOISE: tl.constexpr,
+):
+    token_block_idx = tl.program_id(0)
+    token_block = token_block_idx * BLOCK_SIZE_M + tl.arange(0, BLOCK_SIZE_M)
+    token_mask = token_block < num_tokens
+
+    vocab_block_idx = tl.program_id(1)
+    vocab_block = vocab_block_idx * BLOCK_SIZE_N + tl.arange(0, BLOCK_SIZE_N)
+    vocab_mask = vocab_block < vocab_size
+
+    acc = tl.zeros((BLOCK_SIZE_M, BLOCK_SIZE_N), dtype=tl.float32)
+    for d_start in range(0, hidden_dim, BLOCK_SIZE_K):
+        d_block = d_start + tl.arange(0, BLOCK_SIZE_K)
+        d_mask = d_block < hidden_dim
+        h_tile = tl.load(
+            hidden_states_ptr
+            + token_block[:, None] * hidden_states_stride
+            + d_block[None, :],
+            mask=token_mask[:, None] & d_mask[None, :],
+            other=0.0,
+        )
+        w_tile = tl.load(
+            lm_head_weights_ptr
+            + d_block[:, None]
+            + vocab_block[None, :] * lm_head_weights_stride,
+            mask=d_mask[:, None] & vocab_mask[None, :],
+            other=0.0,
+        )
+        acc += tl.dot(h_tile, w_tile)
+
+    values, idxs = _gumbel_block_argmax(
+        acc,
+        token_block,
+        token_mask,
+        vocab_block,
+        vocab_mask,
+        expanded_idx_mapping_ptr,
+        temp_ptr,
+        seeds_ptr,
+        pos_ptr,
+        processed_logits_ptr,
+        processed_logits_stride,
+        APPLY_TEMPERATURE=APPLY_TEMPERATURE,
+        USE_FP64_NOISE=USE_FP64_NOISE,
+    )
+    token_ids = vocab_start + vocab_block_idx * BLOCK_SIZE_N + idxs
+    tl.store(
+        local_argmax_ptr + token_block * local_argmax_stride + vocab_block_idx,
+        token_ids,
+        mask=token_mask,
+    )
+    tl.store(
+        local_max_ptr + token_block * local_max_stride + vocab_block_idx,
+        values,
+        mask=token_mask,
+    )
 
 
 def gumbel_sample(
@@ -161,8 +318,90 @@ def gumbel_sample(
         vocab_size,
         BLOCK_SIZE=BLOCK_SIZE,
         APPLY_TEMPERATURE=apply_temperature,
+        USE_FP64_NOISE=True,
     )
     # NOTE(woosuk): Use int64 for later indexing.
     max_block_idx = local_max.argmax(dim=-1, keepdim=True)
     sampled = local_argmax.gather(dim=-1, index=max_block_idx).view(-1)
     return sampled
+
+
+def gumbel_flash_sample(
+    hidden_states: torch.Tensor,  # [num_tokens, hidden_size]
+    lm_head: VocabParallelEmbedding,
+    expanded_idx_mapping: torch.Tensor,  # [num_tokens]
+    temperature: torch.Tensor,  # [max_num_reqs]
+    seed: torch.Tensor,  # [max_num_reqs]
+    pos: torch.Tensor,  # [max_num_reqs]
+    apply_temperature: bool,
+    processed_logits_out: torch.Tensor | None = None,
+) -> torch.Tensor:
+    num_tokens, hidden_size = hidden_states.shape
+    assert lm_head.weight.ndim == 2
+    assert lm_head.weight.shape[1] == hidden_size
+    vocab_start = lm_head.shard_indices.org_vocab_start_index
+    vocab_size = lm_head.shard_indices.num_org_elements
+
+    BLOCK_SIZE_M = 16 if num_tokens <= 16 else 32
+    BLOCK_SIZE_K = 128
+    BLOCK_SIZE_N = 128
+    num_token_blocks = triton.cdiv(num_tokens, BLOCK_SIZE_M)
+    num_vocab_blocks = triton.cdiv(vocab_size, BLOCK_SIZE_N)
+    # [num_tokens, num_blocks]
+    block_argmax = hidden_states.new_empty(
+        num_tokens, num_vocab_blocks, dtype=torch.int64
+    )
+    # [num_tokens, num_blocks]
+    block_max = hidden_states.new_empty(
+        num_tokens, num_vocab_blocks, dtype=torch.float32
+    )
+    _gumbel_flash_sample_kernel[(num_token_blocks, num_vocab_blocks)](
+        block_argmax,
+        block_argmax.stride(0),
+        block_max,
+        block_max.stride(0),
+        processed_logits_out,
+        processed_logits_out.stride(0) if processed_logits_out is not None else 0,
+        hidden_states,
+        hidden_states.stride(0),
+        lm_head.weight,
+        lm_head.weight.stride(0),
+        expanded_idx_mapping,
+        seed,
+        pos,
+        temperature,
+        num_tokens,
+        hidden_size,
+        vocab_size,
+        vocab_start,
+        BLOCK_SIZE_M=BLOCK_SIZE_M,
+        BLOCK_SIZE_K=BLOCK_SIZE_K,
+        BLOCK_SIZE_N=BLOCK_SIZE_N,
+        APPLY_TEMPERATURE=apply_temperature,
+        # FP64 is significantly slower on recent hardware (e.g. B300).
+        USE_FP64_NOISE=False,
+        num_warps=8,
+        num_stages=3,
+    )
+
+    # [num_tokens, 1]
+    max_block_idx = block_max.argmax(dim=-1, keepdim=True)
+    # [num_tokens]
+    local_argmax = block_argmax.gather(dim=-1, index=max_block_idx).view(-1)
+
+    tp_size = get_tensor_model_parallel_world_size()
+    if tp_size == 1:
+        return local_argmax
+
+    # [num_tokens]
+    local_max = block_max.gather(dim=-1, index=max_block_idx).view(-1)
+    local_pair = torch.stack([local_max.float(), local_argmax.float()], dim=-1)
+    # [num_tokens, 2 * tp_size]
+    gathered = tensor_model_parallel_all_gather(local_pair, dim=-1)
+    # [num_tokens, tp_size, 2]
+    gathered = gathered.view(num_tokens, tp_size, 2)
+    # [num_tokens, 1]
+    best_rank = gathered[:, :, 0].argmax(dim=-1, keepdim=True)
+    # [num_tokens, 1]
+    sampled = gathered[:, :, 1].gather(dim=-1, index=best_rank).view(-1)
+    return sampled.to(torch.int64)
