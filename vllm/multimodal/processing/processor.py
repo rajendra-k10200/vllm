@@ -1682,11 +1682,70 @@ class BaseMultiModalProcessor(ABC, Generic[_I]):
             prompt_ids,
             mm_info,
             is_update_applied,
-        ) = self._cached_apply_hf_processor(inputs, timing_ctx)
+        ) = self._apply_hf_processor(inputs, timing_ctx)
 
         # NOTE: tokenization_kwargs are not required to init processor
         with timing_ctx.record("apply_prompt_updates"):
             prompt_ids, mm_placeholders = self._maybe_apply_prompt_updates(
+                mm_items=inputs.mm_data_items,
+                prompt_ids=prompt_ids,
+                mm_kwargs=mm_info.kwargs,
+                mm_prompt_updates=mm_info.prompt_updates,
+                is_update_applied=is_update_applied,
+            )
+
+        mm_placeholder_ranges = {
+            modality: [item.to_range() for item in placeholders]
+            for modality, placeholders in mm_placeholders.items()
+        }
+
+        return mm_input(
+            prompt_token_ids=prompt_ids,
+            mm_kwargs=mm_info.kwargs,
+            mm_hashes=mm_info.hashes,
+            mm_placeholders=mm_placeholder_ranges,
+        )
+
+
+class CachedProcessorWrapper:
+    """Decorator that adds a caching layer on top of a multimodal processor.
+
+    Presents the same interface as :class:`BaseMultiModalProcessor` but
+    overrides :meth:`apply` to read/write processed multimodal data through
+    the given :class:`BaseMultiModalProcessorCache`.  This keeps the base
+    processor cache-free so it can be used directly for tokenize-only
+    requests that must not pollute the sender cache.
+    """
+
+    def __init__(
+        self,
+        processor: "BaseMultiModalProcessor",
+        cache: "BaseMultiModalProcessorCache",
+    ) -> None:
+        self._processor = processor
+        self.cache = cache
+        # Expose the cache on the inner processor so that the existing
+        # _cached_apply_hf_processor / _merge_mm_kwargs helpers (which
+        # read ``self.cache``) work unchanged.
+        processor.cache = cache
+
+    # Delegate every attribute not explicitly overridden.
+    def __getattr__(self, name: str):
+        return getattr(self._processor, name)
+
+    def apply(
+        self,
+        inputs: ProcessorInputs,
+        timing_ctx: TimingContext,
+    ) -> MultiModalInput:
+        (
+            prompt_ids,
+            mm_info,
+            is_update_applied,
+        ) = self._processor._cached_apply_hf_processor(inputs, timing_ctx)
+
+        with timing_ctx.record("apply_prompt_updates"):
+            prompt_ids, mm_placeholders = self._processor._maybe_apply_prompt_updates(
                 mm_items=inputs.mm_data_items,
                 prompt_ids=prompt_ids,
                 mm_kwargs=mm_info.kwargs,

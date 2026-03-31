@@ -37,6 +37,7 @@ from vllm.multimodal.parse import (
 )
 from vllm.multimodal.processing import BaseMultiModalProcessor
 from vllm.multimodal.processing import ProcessorInputs as MMProcessorInputs
+from vllm.multimodal.processing.processor import CachedProcessorWrapper
 from vllm.multimodal.registry import MultiModalTimingRegistry
 from vllm.tokenizers import TokenizerLike
 from vllm.utils.async_utils import (
@@ -97,6 +98,7 @@ class BaseRenderer(ABC, Generic[_T]):
         self._async_tokenizer: AsyncMicrobatchTokenizer | None = None
 
         self.mm_processor: BaseMultiModalProcessor | None = None
+        self._uncached_mm_processor: BaseMultiModalProcessor | None = None
         self._mm_cache_stats: MultiModalCacheStats | None = None
         self._clear_mm_cache_async = make_async(
             self.clear_mm_cache, executor=self._executor
@@ -115,11 +117,17 @@ class BaseRenderer(ABC, Generic[_T]):
             mm_tokenizer = copy.deepcopy(tokenizer)
 
             with set_default_torch_num_threads():
-                self.mm_processor = mm_registry.create_processor(
+                self._uncached_mm_processor = mm_registry.create_processor(
                     config.model_config,
                     tokenizer=mm_tokenizer,
-                    cache=mm_processor_cache,
                 )
+
+            if mm_processor_cache:
+                self.mm_processor = CachedProcessorWrapper(
+                    self._uncached_mm_processor, mm_processor_cache
+                )
+            else:
+                self.mm_processor = self._uncached_mm_processor
 
             if mm_processor_cache:
                 self._mm_cache_stats = MultiModalCacheStats()
@@ -625,10 +633,15 @@ class BaseRenderer(ABC, Generic[_T]):
         mm_uuids: MultiModalUUIDDict | None,
         mm_processor_kwargs: Mapping[str, object] | None,
         tokenization_kwargs: dict[str, Any] | None,
+        *,
+        skip_mm_cache: bool = False,
     ) -> "MultiModalInput":
         mm_req_id = f"renderer{self.api_process_rank}-mm-{self._mm_req_counter.inc(1)}"
 
-        mm_processor = self.get_mm_processor()
+        if skip_mm_cache and self._uncached_mm_processor is not None:
+            mm_processor = self._uncached_mm_processor
+        else:
+            mm_processor = self.get_mm_processor()
 
         mm_data_items = mm_processor.info.parse_mm_data(mm_data)
         mm_uuid_items = parse_mm_uuids(mm_uuids)
@@ -670,6 +683,7 @@ class BaseRenderer(ABC, Generic[_T]):
                 mm_processor_kwargs=prompt.get("mm_processor_kwargs"),
                 tokenization_kwargs=None,  # Tokenization already done in Step 2
                 mm_uuids=prompt.get("multi_modal_uuids"),
+                skip_mm_cache=bool(prompt.get("_skip_mm_cache")),
             )
         else:
             engine_input = tokens_input(prompt_token_ids)
@@ -723,6 +737,7 @@ class BaseRenderer(ABC, Generic[_T]):
                 mm_processor_kwargs=prompt.get("mm_processor_kwargs"),
                 tokenization_kwargs=None,
                 mm_uuids=prompt.get("multi_modal_uuids"),
+                skip_mm_cache=bool(prompt.get("_skip_mm_cache")),
             )
         else:
             engine_input = tokens_input(prompt_token_ids)
