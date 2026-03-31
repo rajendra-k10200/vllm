@@ -160,8 +160,20 @@ class ChunkGatedDeltaRule(CustomOp):
         initial_state: torch.Tensor,
         output_final_state: bool,
         cu_seqlens: torch.Tensor | None = None,
+        chunk_indices: torch.Tensor | None = None,
+        chunk_offsets: torch.Tensor | None = None,
         use_qk_l2norm_in_kernel: bool = True,
     ):
+        # chunk_indices/chunk_offsets are accepted for interface parity
+        # with forward_native; expected to be None on the FlashInfer path.
+        if chunk_indices is not None or chunk_offsets is not None:
+            logger.warning_once(
+                "FlashInfer GDN backend received pre-computed "
+                "chunk_indices/chunk_offsets which it does not use. "
+                "This is not a critical error but indicates unexpected "
+                "behavior — please consider filing a bug at "
+                "https://github.com/vllm-project/vllm/issues"
+            )
         return fi_chunk_gated_delta_rule(
             q=q,
             k=k,
@@ -184,6 +196,8 @@ class ChunkGatedDeltaRule(CustomOp):
         initial_state: torch.Tensor,
         output_final_state: bool,
         cu_seqlens: torch.Tensor | None = None,
+        chunk_indices: torch.Tensor | None = None,
+        chunk_offsets: torch.Tensor | None = None,
         use_qk_l2norm_in_kernel: bool = True,
     ):
         return fla_chunk_gated_delta_rule(
@@ -195,6 +209,8 @@ class ChunkGatedDeltaRule(CustomOp):
             initial_state=initial_state,
             output_final_state=output_final_state,
             cu_seqlens=cu_seqlens,
+            chunk_indices=chunk_indices,
+            chunk_offsets=chunk_offsets,
             use_qk_l2norm_in_kernel=use_qk_l2norm_in_kernel,
         )
 
@@ -841,6 +857,8 @@ class GatedDeltaNetAttention(PluggableLayer, MambaBase):
                 initial_state=initial_state,
                 output_final_state=True,
                 cu_seqlens=non_spec_query_start_loc,
+                chunk_indices=attn_metadata.chunk_indices,
+                chunk_offsets=attn_metadata.chunk_offsets,
                 use_qk_l2norm_in_kernel=True,
             )
             # Init cache
