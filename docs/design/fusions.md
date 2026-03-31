@@ -39,7 +39,7 @@ The table below lists the quantization schemes supported by each fusion on each 
 | Fusion                       | SM100 (Blackwell)                        | SM90 (Hopper)                            | SM89 (Ada)                               | SM80 (Ampere) | ROCm                                     |
 | ---------------------------- | ---------------------------------------- | ---------------------------------------- | ---------------------------------------- | ------------- | ---------------------------------------- |
 | `fuse_allreduce_rms`         | FP16/BF16, FP8 static, NVFP4             | FP16/BF16, FP8 static                    | —                                        | —             | —                                        |
-| `fuse_attn_quant`\*          | FP8 static\*, FP8 per-group‡\*, NVFP4\*  | FP8 static\*, FP8 per-group‡\*           | FP8 static\*, FP8 per-group‡\*           | —             | FP8 static\*                             |
+| `fuse_attn_quant`\*          | FP8 static\*, FP8 per-group‡\*, NVFP4\*  | FP8 static\*, FP8 per-group‡\*           | FP8 static\*, FP8 per-group‡\*           | —             | FP8 static\*, FP8 per-group‡\* (untested)|
 | `fuse_rope_kvcache`          | —                                        | —                                        | —                                        | —             | FP16/BF16                                |
 | `enable_qk_norm_rope_fusion` | FP16/BF16                                | FP16/BF16                                | FP16/BF16†                               | FP16/BF16†    | —                                        |
 | `enable_sp`                  | FP16/BF16, FP8 static†                   | FP16/BF16, FP8 static                    | FP16/BF16†                               | FP16/BF16†    | —                                        |
@@ -58,6 +58,7 @@ SM100 support also requires setting `VLLM_DISABLED_KERNELS=FlashInferFP8ScaledMM
 
 ‡ FP8 per-group dynamic quantization fusion is only supported on the `TRITON_ATTN` backend.
 Requires `head_size % group_size == 0`. Supports `group_size=128` and `group_size=64`.
+ROCm support is untested.
 
 ## Enabling / Disabling Fusions
 
@@ -143,7 +144,7 @@ eliminating a full-precision memory round-trip of the attention output. Patterns
 
 `Attention → FP8 dynamic per-group quant` (group_size=128/64):
 
-- `TRITON_ATTN`: CUDA (requires `head_size % group_size == 0`)
+- `TRITON_ATTN`: CUDA, ROCm (untested) (requires `head_size % group_size == 0`)
 
 `Attention → NVFP4 dynamic quant`:
 
