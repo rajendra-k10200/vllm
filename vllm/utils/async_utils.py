@@ -8,7 +8,6 @@ This is similar in concept to the `asyncio` module.
 
 import asyncio
 import contextlib
-import contextvars
 from asyncio import FIRST_COMPLETED, AbstractEventLoop, Future, Task
 from collections.abc import AsyncGenerator, Awaitable, Callable
 from concurrent.futures import Executor, ThreadPoolExecutor
@@ -239,16 +238,11 @@ def make_async(
     This function prevents the blocking function from blocking the
     asyncio event loop.
     The code in this function needs to be thread safe.
-
-    ContextVars from the calling async context are propagated into the
-    executor thread so that e.g. ``skip_mm_processor_cache`` is visible
-    inside offloaded multimodal processing.
     """
 
     def _async_wrapper(*args: P.args, **kwargs: P.kwargs) -> Future[T]:
         loop = asyncio.get_event_loop()
-        ctx = contextvars.copy_context()
-        p_func = partial(ctx.run, func, *args, **kwargs)
+        p_func = partial(func, *args, **kwargs)
         return loop.run_in_executor(executor=executor, func=p_func)
 
     return _async_wrapper
