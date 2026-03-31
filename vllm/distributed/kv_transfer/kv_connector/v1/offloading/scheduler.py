@@ -9,6 +9,7 @@ from vllm.distributed.kv_events import BlockRemoved, BlockStored, KVCacheEvent
 from vllm.distributed.kv_transfer.kv_connector.utils import yield_req_data
 from vllm.distributed.kv_transfer.kv_connector.v1.base import KVConnectorMetadata
 from vllm.distributed.kv_transfer.kv_connector.v1.offloading.common import (
+    DiskPrefetchSpec,
     OffloadingConnectorMetadata,
     ReqId,
 )
@@ -109,6 +110,18 @@ class OffloadingConnectorScheduler:
             # indicates a lookup that should be tried later
             return None, False
         if hits == 0:
+            # CPU miss — record for potential disk prefetch.
+            # Don't allocate anything here (hot loop). The actual
+            # prefetch allocation happens once per step in
+            # build_connector_meta for the top candidates only.
+            from vllm.v1.kv_offload.disk.manager import TieredOffloadingManager
+            if isinstance(self.manager, TieredOffloadingManager):
+                remaining_hashes = list(
+                    self._get_block_hashes(request, start_idx=start_block_idx)
+                )
+                self.manager.record_disk_miss(
+                    request.request_id, remaining_hashes
+                )
             return 0, False
 
         num_hit_tokens = (
@@ -269,10 +282,25 @@ class OffloadingConnectorScheduler:
     def build_connector_meta(
         self, scheduler_output: SchedulerOutput
     ) -> KVConnectorMetadata:
+        # Process disk prefetches: pick top candidate, allocate, dispatch.
+        # This runs ONCE per step (not per request), keeping overhead bounded.
+        disk_prefetches: list[DiskPrefetchSpec] = []
+        from vllm.v1.kv_offload.disk.manager import TieredOffloadingManager
+        if isinstance(self.manager, TieredOffloadingManager):
+            # Pick the best candidate and do the actual allocation
+            self.manager.process_top_disk_miss()
+            # Dispatch any newly allocated prefetches
+            for op in self.manager.take_pending_dispatches():
+                disk_prefetches.append(DiskPrefetchSpec(
+                    cpu_block_ids=op.cpu_block_ids,
+                    disk_block_ids=op.disk_block_ids,
+                ))
+
         meta = OffloadingConnectorMetadata(
             reqs_to_load=self._reqs_to_load,
             reqs_to_store=self._get_reqs_to_store(scheduler_output),
             reqs_to_flush=scheduler_output.preempted_req_ids,
+            disk_prefetches=disk_prefetches,
         )
         self._reqs_to_load = {}
 
